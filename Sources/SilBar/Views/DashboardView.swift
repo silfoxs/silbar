@@ -3,19 +3,65 @@ import SwiftUI
 
 struct DashboardView: View {
     let monitor: SystemMonitor
+    @Environment(\.panelMaxHeight) private var panelMaxHeight
+    @Environment(\.reportPanelContentHeight) private var reportPanelContentHeight
     @State private var page: DashboardPage = .metrics
     @StateObject private var updateManager = UpdateManager()
+    @State private var scrollContentHeight: CGFloat = 0
 
     var body: some View {
         GlassEffectContainer(spacing: 14) {
-            VStack(spacing: 14) {
+            ZStack(alignment: .top) {
+                ScrollView(.vertical, showsIndicators: false) {
+                    pageContent
+                        .padding(.horizontal, 14)
+                        .padding(.top, Self.toolbarClearance)
+                        .padding(.bottom, 14)
+                        .frame(maxWidth: .infinity, alignment: .top)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .onGeometryChange(for: CGFloat.self) { proxy in
+                            proxy.size.height
+                        } action: { newHeight in
+                            scrollContentHeight = newHeight
+                            if newHeight > 0 {
+                                reportPanelContentHeight(newHeight)
+                            }
+                        }
+                }
+                .scrollBounceBehavior(.basedOnSize, axes: .vertical)
+                .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
+                .mask {
+                    VStack(spacing: 0) {
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0),
+                                .init(color: .black.opacity(0.22), location: 0.42),
+                                .init(color: .black.opacity(0.72), location: 0.76),
+                                .init(color: .black, location: 1)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: Self.toolbarClearance)
+
+                        Rectangle()
+                            .fill(.black)
+                    }
+                }
+
                 panelToolbar
-                pageContent
+                    .padding(.horizontal, 14)
+                    .padding(.top, 14)
             }
-            .padding(14)
+            .frame(
+                height: scrollContentHeight > 0 ? min(max(scrollContentHeight, 120), panelMaxHeight) : nil,
+                alignment: .top
+            )
+            .frame(maxHeight: panelMaxHeight, alignment: .top)
         }
-        .background(MenuBarWindowBackgroundCleaner())
     }
+
+    private static let toolbarClearance: CGFloat = 56
 
     private var panelToolbar: some View {
         HStack {

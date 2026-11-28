@@ -36,6 +36,5 @@ struct NetworkPopoverView: View {
             }
             .padding(14)
         }
-        .background(MenuBarWindowBackgroundCleaner())
     }
 }

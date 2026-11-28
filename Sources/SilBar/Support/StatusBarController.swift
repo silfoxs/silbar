@@ -3,17 +3,17 @@ import Combine
 import SwiftUI
 
 @MainActor
-final class StatusBarController: NSObject, NSPopoverDelegate {
+final class StatusBarController: NSObject {
     private let monitor: SystemMonitor
     private let clipboardHistory: ClipboardHistoryStore
     private let clipboardStatusItem: NSStatusItem
     private let mainStatusItem: NSStatusItem
-    private let popover = NSPopover()
-    private let networkPopover = NSPopover()
-    private let cpuPopover = NSPopover()
-    private let tempPopover = NSPopover()
-    private let memoryPopover = NSPopover()
-    private let clipboardPopover = NSPopover()
+    private let mainPanel: MenuBarGlassPanelController
+    private let networkPanel: MenuBarGlassPanelController
+    private let cpuPanel: MenuBarGlassPanelController
+    private let tempPanel: MenuBarGlassPanelController
+    private let memoryPanel: MenuBarGlassPanelController
+    private let clipboardPanel: MenuBarGlassPanelController
     private let clipboardHostingView: NSHostingView<ClipboardStatusIcon>
     private let mainHostingView: NSHostingView<MainStatusIcon>
     private var metricItems: [StatusBarMetricKind: MetricStatusItem] = [:]
@@ -23,30 +23,54 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     private var localEventMonitor: Any?
     private var globalEventMonitor: Any?
     private var resignActiveObserver: NSObjectProtocol?
-    private var popoverAnchorWindows: [ObjectIdentifier: NSPanel] = [:]
-    private var activePopoverID: ObjectIdentifier?
+    private weak var activePanel: MenuBarGlassPanelController?
 
     init(monitor: SystemMonitor) {
         self.monitor = monitor
-        clipboardHistory = ClipboardHistoryStore()
+        let clipboardHistory = ClipboardHistoryStore()
+        self.clipboardHistory = clipboardHistory
         clipboardStatusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         mainStatusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         clipboardHostingView = NSHostingView(rootView: ClipboardStatusIcon())
         mainHostingView = NSHostingView(rootView: MainStatusIcon())
 
+        mainPanel = MenuBarGlassPanelController(
+            width: 430,
+            managesScroll: true,
+            rootView: DashboardView(monitor: monitor)
+        )
+        networkPanel = MenuBarGlassPanelController(
+            width: 430,
+            rootView: NetworkPopoverView(monitor: monitor)
+        )
+        cpuPanel = MenuBarGlassPanelController(
+            width: 430,
+            rootView: CPUPopoverView(monitor: monitor)
+        )
+        tempPanel = MenuBarGlassPanelController(
+            width: 430,
+            rootView: CPUPopoverView(monitor: monitor)
+        )
+        memoryPanel = MenuBarGlassPanelController(
+            width: 430,
+            rootView: MemoryPopoverView(monitor: monitor)
+        )
+        clipboardPanel = MenuBarGlassPanelController(
+            width: 430,
+            fixedHeight: 620,
+            rootView: ClipboardPopoverView(store: clipboardHistory) { entry in
+                clipboardHistory.copy(entry)
+            }
+        )
+
         super.init()
 
+        configurePanelCallbacks()
         configureClipboardStatusButton()
         mainStatusItem.autosaveName = "SilBar.main"
         mainStatusItem.isVisible = true
         configureMainStatusButton()
         rebuildMetricStatusItems()
-        configurePopover()
-        configureNetworkPopover()
-        configureCPUPopover(cpuPopover)
-        configureCPUPopover(tempPopover)
-        configureMemoryPopover()
-        configureClipboardPopover()
         updateStatusItems(with: monitor.snapshot)
 
         snapshotCancellable = monitor.$snapshot.sink { [weak self] snapshot in
@@ -64,6 +88,22 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             }
     }
 
+    private var allPanels: [MenuBarGlassPanelController] {
+        [mainPanel, networkPanel, cpuPanel, tempPanel, memoryPanel, clipboardPanel]
+    }
+
+    private func configurePanelCallbacks() {
+        for panel in allPanels {
+            panel.onClose = { [weak self, weak panel] in
+                guard let self, let panel, self.activePanel === panel else {
+                    return
+                }
+                self.stopCloseObservers()
+                self.activePanel = nil
+            }
+        }
+    }
+
     private func configureMainStatusButton() {
         guard let button = mainStatusItem.button else {
             return
@@ -72,7 +112,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         button.title = ""
         button.image = nil
         button.target = self
-        button.action = #selector(togglePopover(_:))
+        button.action = #selector(toggleMainPanel(_:))
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
 
         mainHostingView.translatesAutoresizingMaskIntoConstraints = false
@@ -101,7 +141,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         button.title = ""
         button.image = nil
         button.target = self
-        button.action = #selector(toggleClipboardPopover(_:))
+        button.action = #selector(toggleClipboardPanel(_:))
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
 
         clipboardHostingView.translatesAutoresizingMaskIntoConstraints = false
@@ -136,15 +176,15 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
 
             if kind == .network {
                 button.target = self
-                button.action = #selector(toggleNetworkPopover(_:))
+                button.action = #selector(toggleNetworkPanel(_:))
                 button.sendAction(on: [.leftMouseUp, .rightMouseUp])
             } else if kind == .cpu || kind == .temp {
                 button.target = self
-                button.action = #selector(toggleCPUPopover(_:))
+                button.action = #selector(toggleCPUPanel(_:))
                 button.sendAction(on: [.leftMouseUp, .rightMouseUp])
             } else if kind == .memory {
                 button.target = self
-                button.action = #selector(toggleMemoryPopover(_:))
+                button.action = #selector(toggleMemoryPanel(_:))
                 button.sendAction(on: [.leftMouseUp, .rightMouseUp])
             }
 
@@ -161,63 +201,6 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
 
             metricItems[kind] = MetricStatusItem(item: item, hostingView: hostingView)
         }
-    }
-
-    private func configurePopover() {
-        popover.behavior = .transient
-        popover.delegate = self
-        popover.contentSize = NSSize(width: 430, height: 620)
-        popover.contentViewController = NSHostingController(
-            rootView: DashboardView(monitor: monitor)
-                .frame(width: 430)
-                .containerBackground(.clear, for: .window)
-        )
-    }
-
-    private func configureNetworkPopover() {
-        networkPopover.behavior = .transient
-        networkPopover.delegate = self
-        networkPopover.contentSize = NSSize(width: 430, height: 620)
-        networkPopover.contentViewController = NSHostingController(
-            rootView: NetworkPopoverView(monitor: monitor)
-                .frame(width: 430)
-                .containerBackground(.clear, for: .window)
-        )
-    }
-
-    private func configureCPUPopover(_ popover: NSPopover) {
-        popover.behavior = .transient
-        popover.delegate = self
-        popover.contentSize = NSSize(width: 430, height: 620)
-        popover.contentViewController = NSHostingController(
-            rootView: CPUPopoverView(monitor: monitor)
-                .frame(width: 430)
-                .containerBackground(.clear, for: .window)
-        )
-    }
-
-    private func configureMemoryPopover() {
-        memoryPopover.behavior = .transient
-        memoryPopover.delegate = self
-        memoryPopover.contentSize = NSSize(width: 430, height: 620)
-        memoryPopover.contentViewController = NSHostingController(
-            rootView: MemoryPopoverView(monitor: monitor)
-                .frame(width: 430)
-                .containerBackground(.clear, for: .window)
-        )
-    }
-
-    private func configureClipboardPopover() {
-        clipboardPopover.behavior = .transient
-        clipboardPopover.delegate = self
-        clipboardPopover.contentSize = NSSize(width: 430, height: 620)
-        clipboardPopover.contentViewController = NSHostingController(
-            rootView: ClipboardPopoverView(store: clipboardHistory) { [weak self] entry in
-                self?.clipboardHistory.copy(entry)
-            }
-            .frame(width: 430, height: 620, alignment: .top)
-            .containerBackground(.clear, for: .window)
-        )
     }
 
     private func updateStatusItems(with snapshot: MetricSnapshot) {
@@ -246,302 +229,122 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         StatusBarPreferences.orderedMetricKinds().filter(\.isEnabled)
     }
 
-    @objc private func togglePopover(_ sender: Any?) {
-        if popover.isShown {
-            closePopover(sender)
-            return
-        }
-
+    @objc private func toggleMainPanel(_ sender: Any?) {
         guard let button = mainStatusItem.button else {
             return
         }
 
-        showPopover(relativeTo: button)
+        toggle(mainPanel, relativeTo: button)
     }
 
-    @objc private func toggleNetworkPopover(_ sender: Any?) {
-        if networkPopover.isShown {
-            closeNetworkPopover(sender)
+    @objc private func toggleNetworkPanel(_ sender: Any?) {
+        guard let button = metricItems[.network]?.item.button else {
             return
         }
 
-        guard let networkItem = metricItems[.network]?.item.button else {
-            return
-        }
-
-        showNetworkPopover(relativeTo: networkItem)
+        toggle(networkPanel, relativeTo: button)
     }
 
-    @objc private func toggleCPUPopover(_ sender: Any?) {
+    @objc private func toggleCPUPanel(_ sender: Any?) {
         guard
             let button = sender as? NSStatusBarButton,
-            let targetPopover = cpuPopover(for: button)
+            let targetPanel = cpuPanel(for: button)
         else {
             return
         }
 
-        if targetPopover.isShown {
-            closeCPUPopover(targetPopover, sender)
+        toggle(targetPanel, relativeTo: button)
+    }
+
+    @objc private func toggleMemoryPanel(_ sender: Any?) {
+        guard let button = metricItems[.memory]?.item.button else {
             return
         }
 
-        closeOtherCPUPopovers(except: targetPopover)
-        showCPUPopover(targetPopover, relativeTo: button)
+        toggle(memoryPanel, relativeTo: button)
     }
 
-    @objc private func toggleMemoryPopover(_ sender: Any?) {
-        if memoryPopover.isShown {
-            closeMemoryPopover(sender)
+    @objc private func toggleClipboardPanel(_ sender: Any?) {
+        guard let button = clipboardStatusItem.button else {
             return
         }
 
-        guard let memoryItem = metricItems[.memory]?.item.button else {
+        if !clipboardPanel.isShown {
+            clipboardHistory.prepareForPresentation()
+        }
+        toggle(clipboardPanel, relativeTo: button)
+    }
+
+    private func toggle(_ panel: MenuBarGlassPanelController, relativeTo button: NSStatusBarButton) {
+        if panel.isShown {
+            close(panel, animated: true)
             return
         }
 
-        showMemoryPopover(relativeTo: memoryItem)
+        let switchedFromAnotherPanel = closeOtherPanels(except: panel)
+        activePanel = panel
+        startCloseObservers()
+        panel.show(relativeTo: button, animated: !switchedFromAnotherPanel)
     }
 
-    @objc private func toggleClipboardPopover(_ sender: Any?) {
-        if clipboardPopover.isShown {
-            closeClipboardPopover(sender)
+    private func close(_ panel: MenuBarGlassPanelController, animated: Bool) {
+        guard panel.isShown else {
+            if activePanel === panel {
+                stopCloseObservers()
+                activePanel = nil
+            }
             return
         }
 
-        guard let clipboardItem = clipboardStatusItem.button else {
-            return
-        }
-
-        showClipboardPopover(relativeTo: clipboardItem)
-    }
-
-    private func showPopover(relativeTo button: NSStatusBarButton) {
-        activePopoverID = ObjectIdentifier(popover)
-        closeOtherPopovers(except: popover)
-        startPopoverCloseObservers()
-        show(popover, relativeTo: button)
-    }
-
-    private func closePopover(_ sender: Any?) {
-        guard popover.isShown else {
-            stopPopoverCloseObserversIfActive(popover)
-            return
-        }
-
-        popover.performClose(sender)
-        stopPopoverCloseObserversIfActive(popover)
-    }
-
-    private func showNetworkPopover(relativeTo button: NSStatusBarButton) {
-        activePopoverID = ObjectIdentifier(networkPopover)
-        closeOtherPopovers(except: networkPopover)
-        startNetworkPopoverCloseObservers()
-        show(networkPopover, relativeTo: button)
-    }
-
-    private func closeNetworkPopover(_ sender: Any?) {
-        guard networkPopover.isShown else {
-            stopPopoverCloseObserversIfActive(networkPopover)
-            return
-        }
-
-        networkPopover.performClose(sender)
-        stopPopoverCloseObserversIfActive(networkPopover)
-    }
-
-    private func showMemoryPopover(relativeTo button: NSStatusBarButton) {
-        activePopoverID = ObjectIdentifier(memoryPopover)
-        closeOtherPopovers(except: memoryPopover)
-        startMemoryPopoverCloseObservers()
-        show(memoryPopover, relativeTo: button)
-    }
-
-    private func closeMemoryPopover(_ sender: Any?) {
-        guard memoryPopover.isShown else {
-            stopPopoverCloseObserversIfActive(memoryPopover)
-            return
-        }
-
-        memoryPopover.performClose(sender)
-        stopPopoverCloseObserversIfActive(memoryPopover)
-    }
-
-    private func showClipboardPopover(relativeTo button: NSStatusBarButton) {
-        clipboardHistory.prepareForPresentation()
-        activePopoverID = ObjectIdentifier(clipboardPopover)
-        closeOtherPopovers(except: clipboardPopover)
-        startClipboardPopoverCloseObservers()
-        show(clipboardPopover, relativeTo: button)
-    }
-
-    private func closeClipboardPopover(_ sender: Any?) {
-        guard clipboardPopover.isShown else {
-            stopPopoverCloseObserversIfActive(clipboardPopover)
-            return
-        }
-
-        clipboardPopover.performClose(sender)
-        stopPopoverCloseObserversIfActive(clipboardPopover)
-    }
-
-    private func showCPUPopover(_ popover: NSPopover, relativeTo button: NSStatusBarButton) {
-        activePopoverID = ObjectIdentifier(popover)
-        closeOtherPopovers(except: popover)
-        startCPUPopoverCloseObservers()
-        show(popover, relativeTo: button)
-    }
-
-    private func show(_ popover: NSPopover, relativeTo button: NSStatusBarButton) {
-        let anchorView = fixedAnchorView(for: popover, relativeTo: button)
-        popover.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: .minY)
-        popover.contentViewController?.view.window?.isOpaque = false
-        popover.contentViewController?.view.window?.backgroundColor = .clear
-    }
-
-    private func fixedAnchorView(for popover: NSPopover, relativeTo button: NSStatusBarButton) -> NSView {
-        guard let statusWindow = button.window else {
-            return button
-        }
-
-        let buttonFrameInWindow = button.convert(button.bounds, to: nil)
-        let buttonFrameOnScreen = statusWindow.convertToScreen(buttonFrameInWindow)
-        let popoverID = ObjectIdentifier(popover)
-        let anchorWindow = popoverAnchorWindows[popoverID] ?? makePopoverAnchorWindow(frame: buttonFrameOnScreen)
-
-        anchorWindow.setFrame(buttonFrameOnScreen, display: false)
-        anchorWindow.orderFrontRegardless()
-        popoverAnchorWindows[popoverID] = anchorWindow
-
-        return anchorWindow.contentView ?? button
-    }
-
-    private func makePopoverAnchorWindow(frame: NSRect) -> NSPanel {
-        let window = NSPanel(
-            contentRect: frame,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        window.backgroundColor = .clear
-        window.isOpaque = false
-        window.hasShadow = false
-        window.ignoresMouseEvents = true
-        window.hidesOnDeactivate = false
-        window.isFloatingPanel = true
-        window.becomesKeyOnlyIfNeeded = true
-        window.level = .statusBar
-        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        return window
-    }
-
-    private func hidePopoverAnchor(for popover: NSPopover) {
-        hidePopoverAnchor(withID: ObjectIdentifier(popover))
-    }
-
-    private func hidePopoverAnchor(withID popoverID: ObjectIdentifier) {
-        popoverAnchorWindows[popoverID]?.orderOut(nil)
-    }
-
-    private func hideAllPopoverAnchors() {
-        for window in popoverAnchorWindows.values {
-            window.orderOut(nil)
+        panel.close(animated: animated)
+        if activePanel === panel {
+            stopCloseObservers()
+            activePanel = nil
         }
     }
 
-    private func closeCPUPopover(_ popover: NSPopover, _ sender: Any?) {
-        guard popover.isShown else {
-            stopPopoverCloseObserversIfActive(popover)
-            return
+    @discardableResult
+    private func closeOtherPanels(except targetPanel: MenuBarGlassPanelController?) -> Bool {
+        var closedAny = false
+        for panel in allPanels where panel !== targetPanel && panel.isShown {
+            panel.close(animated: false)
+            closedAny = true
         }
-
-        popover.performClose(sender)
-        stopPopoverCloseObserversIfActive(popover)
+        return closedAny
     }
 
-    private func closeShownCPUPopovers(_ sender: Any?) {
-        closeOtherCPUPopovers(except: nil, sender)
-        if activePopoverID == ObjectIdentifier(cpuPopover) || activePopoverID == ObjectIdentifier(tempPopover) {
-            stopCPUPopoverCloseObservers()
-            activePopoverID = nil
-        }
-    }
-
-    private func closeOtherPopovers(except activePopover: NSPopover?, _ sender: Any? = nil) {
-        for popover in [popover, networkPopover, cpuPopover, tempPopover, memoryPopover, clipboardPopover] where popover !== activePopover && popover.isShown {
-            popover.performClose(sender)
-        }
-    }
-
-    private func closeOtherCPUPopovers(except activePopover: NSPopover?, _ sender: Any? = nil) {
-        for popover in [cpuPopover, tempPopover] where popover !== activePopover && popover.isShown {
-            popover.performClose(sender)
-        }
-    }
-
-    private func cpuPopover(for button: NSStatusBarButton) -> NSPopover? {
+    private func cpuPanel(for button: NSStatusBarButton) -> MenuBarGlassPanelController? {
         if button === metricItems[.cpu]?.item.button {
-            return cpuPopover
+            return cpuPanel
         }
         if button === metricItems[.temp]?.item.button {
-            return tempPopover
+            return tempPanel
         }
         return nil
     }
 
-    nonisolated func popoverDidClose(_ notification: Notification) {
-        let closedPopoverID = (notification.object as AnyObject?).map(ObjectIdentifier.init)
+    private func startCloseObservers() {
+        stopCloseObservers()
 
-        Task { @MainActor in
-            guard let closedPopoverID else {
-                self.hideAllPopoverAnchors()
-                self.stopPopoverCloseObservers()
-                self.stopNetworkPopoverCloseObservers()
-                self.stopCPUPopoverCloseObservers()
-                self.stopMemoryPopoverCloseObservers()
-                self.stopClipboardPopoverCloseObservers()
-                self.activePopoverID = nil
-                return
-            }
-
-            self.hidePopoverAnchor(withID: closedPopoverID)
-
-            guard closedPopoverID == self.activePopoverID else {
-                return
-            }
-
-            if closedPopoverID == ObjectIdentifier(self.popover) {
-                self.stopPopoverCloseObservers()
-            } else if closedPopoverID == ObjectIdentifier(self.networkPopover) {
-                self.stopNetworkPopoverCloseObservers()
-            } else if closedPopoverID == ObjectIdentifier(self.cpuPopover) || closedPopoverID == ObjectIdentifier(self.tempPopover) {
-                if !self.isCPUPopoverShown {
-                    self.stopCPUPopoverCloseObservers()
+        localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
+            if event.type == .keyDown, event.keyCode == 53 {
+                Task { @MainActor in
+                    self?.closeActivePanel()
                 }
-            } else if closedPopoverID == ObjectIdentifier(self.memoryPopover) {
-                self.stopMemoryPopoverCloseObservers()
-            } else if closedPopoverID == ObjectIdentifier(self.clipboardPopover) {
-                self.stopClipboardPopoverCloseObservers()
+                return nil
             }
 
-            if !self.isAnyPopoverShown {
-                self.activePopoverID = nil
-            }
-        }
-    }
-
-    private func startPopoverCloseObservers() {
-        stopPopoverCloseObservers()
-
-        localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-            Task { @MainActor in
-                self?.closePopoverIfNeeded(for: event)
+            if event.type == .leftMouseDown || event.type == .rightMouseDown {
+                Task { @MainActor in
+                    self?.closeActivePanelIfNeeded(for: event)
+                }
             }
             return event
         }
 
         globalEventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             Task { @MainActor in
-                self?.closePopover(nil)
+                self?.closeActivePanel()
             }
         }
 
@@ -551,12 +354,12 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.closePopover(nil)
+                self?.closeActivePanel()
             }
         }
     }
 
-    private func stopPopoverCloseObservers() {
+    private func stopCloseObservers() {
         if let localEventMonitor {
             NSEvent.removeMonitor(localEventMonitor)
             self.localEventMonitor = nil
@@ -571,390 +374,53 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             NotificationCenter.default.removeObserver(resignActiveObserver)
             self.resignActiveObserver = nil
         }
-
-        hidePopoverAnchor(for: popover)
     }
 
-    private func startNetworkPopoverCloseObservers() {
-        stopNetworkPopoverCloseObservers()
-
-        localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-            Task { @MainActor in
-                self?.closeNetworkPopoverIfNeeded(for: event)
-            }
-            return event
-        }
-
-        globalEventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            Task { @MainActor in
-                self?.closeNetworkPopover(nil)
-            }
-        }
-
-        resignActiveObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.didResignActiveNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.closeNetworkPopover(nil)
-            }
-        }
-    }
-
-    private func stopNetworkPopoverCloseObservers() {
-        if let localEventMonitor {
-            NSEvent.removeMonitor(localEventMonitor)
-            self.localEventMonitor = nil
-        }
-
-        if let globalEventMonitor {
-            NSEvent.removeMonitor(globalEventMonitor)
-            self.globalEventMonitor = nil
-        }
-
-        if let resignActiveObserver {
-            NotificationCenter.default.removeObserver(resignActiveObserver)
-            self.resignActiveObserver = nil
-        }
-
-        hidePopoverAnchor(for: networkPopover)
-    }
-
-    private func startCPUPopoverCloseObservers() {
-        stopCPUPopoverCloseObservers()
-
-        localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-            Task { @MainActor in
-                self?.closeCPUPopoverIfNeeded(for: event)
-            }
-            return event
-        }
-
-        globalEventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            Task { @MainActor in
-                self?.closeShownCPUPopovers(nil)
-            }
-        }
-
-        resignActiveObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.didResignActiveNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.closeShownCPUPopovers(nil)
-            }
-        }
-    }
-
-    private func stopCPUPopoverCloseObservers() {
-        if let localEventMonitor {
-            NSEvent.removeMonitor(localEventMonitor)
-            self.localEventMonitor = nil
-        }
-
-        if let globalEventMonitor {
-            NSEvent.removeMonitor(globalEventMonitor)
-            self.globalEventMonitor = nil
-        }
-
-        if let resignActiveObserver {
-            NotificationCenter.default.removeObserver(resignActiveObserver)
-            self.resignActiveObserver = nil
-        }
-
-        hidePopoverAnchor(for: cpuPopover)
-        hidePopoverAnchor(for: tempPopover)
-    }
-
-    private func startMemoryPopoverCloseObservers() {
-        stopMemoryPopoverCloseObservers()
-
-        localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-            Task { @MainActor in
-                self?.closeMemoryPopoverIfNeeded(for: event)
-            }
-            return event
-        }
-
-        globalEventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            Task { @MainActor in
-                self?.closeMemoryPopover(nil)
-            }
-        }
-
-        resignActiveObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.didResignActiveNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.closeMemoryPopover(nil)
-            }
-        }
-    }
-
-    private func stopMemoryPopoverCloseObservers() {
-        if let localEventMonitor {
-            NSEvent.removeMonitor(localEventMonitor)
-            self.localEventMonitor = nil
-        }
-
-        if let globalEventMonitor {
-            NSEvent.removeMonitor(globalEventMonitor)
-            self.globalEventMonitor = nil
-        }
-
-        if let resignActiveObserver {
-            NotificationCenter.default.removeObserver(resignActiveObserver)
-            self.resignActiveObserver = nil
-        }
-
-        hidePopoverAnchor(for: memoryPopover)
-    }
-
-    private func startClipboardPopoverCloseObservers() {
-        stopClipboardPopoverCloseObservers()
-
-        localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-            Task { @MainActor in
-                self?.closeClipboardPopoverIfNeeded(for: event)
-            }
-            return event
-        }
-
-        globalEventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            Task { @MainActor in
-                self?.closeClipboardPopover(nil)
-            }
-        }
-
-        resignActiveObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.didResignActiveNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.closeClipboardPopover(nil)
-            }
-        }
-    }
-
-    private func stopClipboardPopoverCloseObservers() {
-        if let localEventMonitor {
-            NSEvent.removeMonitor(localEventMonitor)
-            self.localEventMonitor = nil
-        }
-
-        if let globalEventMonitor {
-            NSEvent.removeMonitor(globalEventMonitor)
-            self.globalEventMonitor = nil
-        }
-
-        if let resignActiveObserver {
-            NotificationCenter.default.removeObserver(resignActiveObserver)
-            self.resignActiveObserver = nil
-        }
-
-        hidePopoverAnchor(for: clipboardPopover)
-    }
-
-    private func stopPopoverCloseObserversIfActive(_ popover: NSPopover) {
-        guard activePopoverID == ObjectIdentifier(popover) else {
+    private func closeActivePanel() {
+        guard let activePanel else {
+            stopCloseObservers()
             return
         }
 
-        if popover === self.popover {
-            stopPopoverCloseObservers()
-        } else if popover === networkPopover {
-            stopNetworkPopoverCloseObservers()
-        } else if popover === cpuPopover || popover === tempPopover {
-            stopCPUPopoverCloseObservers()
-        } else if popover === memoryPopover {
-            stopMemoryPopoverCloseObservers()
-        } else if popover === clipboardPopover {
-            stopClipboardPopoverCloseObservers()
-        }
-
-        activePopoverID = nil
+        close(activePanel, animated: true)
     }
 
-    private func closePopoverIfNeeded(for event: NSEvent) {
-        guard popover.isShown else {
-            stopPopoverCloseObserversIfActive(popover)
+    private func closeActivePanelIfNeeded(for event: NSEvent) {
+        guard let activePanel, activePanel.isShown else {
+            stopCloseObservers()
+            self.activePanel = nil
             return
         }
 
-        if isEventInsideStatusButton(event) || isEventInsidePopover(event) {
+        if event.window === activePanel.window || isEventInsideAnyStatusButton(event) {
             return
         }
 
-        closePopover(nil)
+        close(activePanel, animated: true)
     }
 
-    private func isEventInsideStatusButton(_ event: NSEvent) -> Bool {
-        guard
-            let button = mainStatusItem.button,
-            event.window === button.window
-        else {
-            return false
+    private func isEventInsideAnyStatusButton(_ event: NSEvent) -> Bool {
+        var buttons: [NSStatusBarButton] = []
+        if let mainButton = mainStatusItem.button {
+            buttons.append(mainButton)
         }
-
-        let point = button.convert(event.locationInWindow, from: nil)
-        return button.bounds.contains(point)
-    }
-
-    private func isEventInsidePopover(_ event: NSEvent) -> Bool {
-        guard let window = popover.contentViewController?.view.window else {
-            return false
+        if let clipboardButton = clipboardStatusItem.button {
+            buttons.append(clipboardButton)
         }
-
-        return event.window === window
-    }
-
-    private func closeNetworkPopoverIfNeeded(for event: NSEvent) {
-        guard networkPopover.isShown else {
-            stopPopoverCloseObserversIfActive(networkPopover)
-            return
-        }
-
-        if isEventInsideNetworkStatusButton(event) || isEventInsideNetworkPopover(event) {
-            return
-        }
-
-        closeNetworkPopover(nil)
-    }
-
-    private func isEventInsideNetworkStatusButton(_ event: NSEvent) -> Bool {
-        guard
-            let button = metricItems[.network]?.item.button,
-            event.window === button.window
-        else {
-            return false
-        }
-
-        let point = button.convert(event.locationInWindow, from: nil)
-        return button.bounds.contains(point)
-    }
-
-    private func isEventInsideNetworkPopover(_ event: NSEvent) -> Bool {
-        guard let window = networkPopover.contentViewController?.view.window else {
-            return false
-        }
-
-        return event.window === window
-    }
-
-    private func closeCPUPopoverIfNeeded(for event: NSEvent) {
-        guard isCPUPopoverShown else {
-            if activePopoverID == ObjectIdentifier(cpuPopover) || activePopoverID == ObjectIdentifier(tempPopover) {
-                stopCPUPopoverCloseObservers()
-                activePopoverID = nil
+        for metricItem in metricItems.values {
+            if let button = metricItem.item.button {
+                buttons.append(button)
             }
-            return
         }
 
-        if isEventInsideCPUStatusButton(event) || isEventInsideCPUPopover(event) {
-            return
-        }
-
-        closeShownCPUPopovers(nil)
-    }
-
-    private func isEventInsideCPUStatusButton(_ event: NSEvent) -> Bool {
-        [metricItems[.cpu]?.item.button, metricItems[.temp]?.item.button].contains { button in
-            guard let button, event.window === button.window else {
+        return buttons.contains { button in
+            guard event.window === button.window else {
                 return false
             }
 
             let point = button.convert(event.locationInWindow, from: nil)
             return button.bounds.contains(point)
         }
-    }
-
-    private func isEventInsideCPUPopover(_ event: NSEvent) -> Bool {
-        [cpuPopover, tempPopover].contains { popover in
-            guard let window = popover.contentViewController?.view.window else {
-                return false
-            }
-
-            return event.window === window
-        }
-    }
-
-    private var isCPUPopoverShown: Bool {
-        cpuPopover.isShown || tempPopover.isShown
-    }
-
-    private func closeMemoryPopoverIfNeeded(for event: NSEvent) {
-        guard memoryPopover.isShown else {
-            stopPopoverCloseObserversIfActive(memoryPopover)
-            return
-        }
-
-        if isEventInsideMemoryStatusButton(event) || isEventInsideMemoryPopover(event) {
-            return
-        }
-
-        closeMemoryPopover(nil)
-    }
-
-    private func isEventInsideMemoryStatusButton(_ event: NSEvent) -> Bool {
-        guard
-            let button = metricItems[.memory]?.item.button,
-            event.window === button.window
-        else {
-            return false
-        }
-
-        let point = button.convert(event.locationInWindow, from: nil)
-        return button.bounds.contains(point)
-    }
-
-    private func isEventInsideMemoryPopover(_ event: NSEvent) -> Bool {
-        guard let window = memoryPopover.contentViewController?.view.window else {
-            return false
-        }
-
-        return event.window === window
-    }
-
-    private func closeClipboardPopoverIfNeeded(for event: NSEvent) {
-        guard clipboardPopover.isShown else {
-            stopPopoverCloseObserversIfActive(clipboardPopover)
-            return
-        }
-
-        if isEventInsideClipboardStatusButton(event) || isEventInsideClipboardPopover(event) {
-            return
-        }
-
-        closeClipboardPopover(nil)
-    }
-
-    private func isEventInsideClipboardStatusButton(_ event: NSEvent) -> Bool {
-        guard
-            let button = clipboardStatusItem.button,
-            event.window === button.window
-        else {
-            return false
-        }
-
-        let point = button.convert(event.locationInWindow, from: nil)
-        return button.bounds.contains(point)
-    }
-
-    private func isEventInsideClipboardPopover(_ event: NSEvent) -> Bool {
-        guard let window = clipboardPopover.contentViewController?.view.window else {
-            return false
-        }
-
-        return event.window === window
-    }
-
-    private var isAnyPopoverShown: Bool {
-        popover.isShown || networkPopover.isShown || isCPUPopoverShown || memoryPopover.isShown || clipboardPopover.isShown
     }
 }
 

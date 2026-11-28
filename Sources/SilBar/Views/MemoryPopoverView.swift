@@ -11,7 +11,6 @@ struct MemoryPopoverView: View {
             }
             .padding(14)
         }
-        .background(MenuBarWindowBackgroundCleaner())
     }
 
     private var headerSection: some View {

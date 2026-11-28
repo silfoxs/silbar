@@ -17,7 +17,6 @@ struct ClipboardPopoverView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(MenuBarWindowBackgroundCleaner())
         .overlay(alignment: .bottom) {
             if showsCopyConfirmation {
                 Label("已复制", systemImage: "checkmark.circle.fill")
@@ -49,9 +48,9 @@ struct ClipboardPopoverView: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, minHeight: 120)
+                .lightBackground(cornerRadius: 18)
                 .padding(.horizontal, 14)
-                .padding(.top, 24)
-                .glassEffect(.regular, in: .rect(cornerRadius: 18))
+                .padding(.top, 4)
         } else {
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(spacing: 8) {
@@ -105,7 +104,7 @@ private struct ClipboardHistoryRow: View {
             .contentShape(Rectangle())
             .background {
                 RoundedRectangle(cornerRadius: 10)
-                    .fill(.primary.opacity(isHovered ? 0.08 : 0))
+                    .fill(.primary.opacity(isHovered ? 0.12 : 0))
             }
             .onHover { isHovered = $0 }
             .animation(.easeOut(duration: 0.12), value: isHovered)

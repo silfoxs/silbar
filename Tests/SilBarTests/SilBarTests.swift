@@ -4,9 +4,11 @@ import XCTest
 final class SilBarTests: XCTestCase {
     func testByteFormatterUsesBinaryUnits() {
         XCTAssertEqual(ByteFormatter.size(0), "0 B")
-        XCTAssertEqual(ByteFormatter.size(1_024), "1 KB")
+        XCTAssertEqual(ByteFormatter.size(1_024), "1.0 KB")
         XCTAssertEqual(ByteFormatter.size(1_536), "1.5 KB")
-        XCTAssertEqual(ByteFormatter.speed(1_024), "1 KB/s")
+        XCTAssertEqual(ByteFormatter.speed(0), "0.0 KB/s")
+        XCTAssertEqual(ByteFormatter.speed(512), "0.5 KB/s")
+        XCTAssertEqual(ByteFormatter.speed(1_024), "1.0 KB/s")
     }
 
     func testVersionParsingAndComparison() {

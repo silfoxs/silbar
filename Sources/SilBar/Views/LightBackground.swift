@@ -4,7 +4,7 @@ extension View {
     func lightBackground(cornerRadius: CGFloat = 18) -> some View {
         background {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(.primary.opacity(0.08))
+                .fill(.primary.opacity(0.05))
         }
     }
 
@@ -15,7 +15,7 @@ extension View {
     func lightCapsuleBackground() -> some View {
         background {
             Capsule()
-                .fill(.primary.opacity(0.08))
+                .fill(.primary.opacity(0.05))
         }
     }
 }
@@ -28,7 +28,7 @@ private struct HoverableLightBackground: ViewModifier {
         content
             .background {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(.primary.opacity(isHovered ? 0.13 : 0.08))
+                    .fill(.primary.opacity(isHovered ? 0.13 : 0.05))
             }
             .onHover { isHovered = $0 }
             .animation(.easeOut(duration: 0.12), value: isHovered)
