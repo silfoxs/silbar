@@ -19,6 +19,11 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("IOKit")
             ]
+        ),
+        .testTarget(
+            name: "SilBarTests",
+            dependencies: ["SilBar"],
+            path: "Tests/SilBarTests"
         )
     ]
 )

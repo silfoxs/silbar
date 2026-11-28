@@ -3,17 +3,26 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct ProcessRow: Identifiable {
-    let id = UUID()
     let pid: Int32?
     let name: String
     let primary: String
     var detailItems: [ProcessRowDetail] = []
+
+    var id: String {
+        if let pid {
+            return "pid:\(pid)"
+        }
+        return "name:\(name)"
+    }
 }
 
 struct ProcessRowDetail: Identifiable {
-    let id = UUID()
     let systemImage: String
     let text: String
+
+    var id: String {
+        "\(systemImage):\(text)"
+    }
 }
 
 struct ProcessListCard: View {
@@ -76,6 +85,8 @@ struct ProcessListCard: View {
 }
 
 private struct ProcessIcon: View {
+    private static let cache = NSCache<NSString, NSImage>()
+
     let pid: Int32?
     let name: String
 
@@ -87,6 +98,17 @@ private struct ProcessIcon: View {
     }
 
     private var icon: NSImage {
+        let cacheKey = pid.map { "pid:\($0)" } ?? "name:\(name)"
+        if let cached = Self.cache.object(forKey: cacheKey as NSString) {
+            return cached
+        }
+
+        let resolvedIcon = resolveIcon()
+        Self.cache.setObject(resolvedIcon, forKey: cacheKey as NSString)
+        return resolvedIcon
+    }
+
+    private func resolveIcon() -> NSImage {
         if let pid, let app = NSRunningApplication(processIdentifier: pid), let icon = app.icon {
             return icon
         }

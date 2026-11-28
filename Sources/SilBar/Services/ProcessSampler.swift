@@ -304,18 +304,30 @@ final class ProcessSampler: @unchecked Sendable {
         return name.count > 28 ? String(name.prefix(25)) + "..." : name
     }
 
-    private func run(_ launchPath: String, arguments: [String]) -> String {
+    private func run(
+        _ launchPath: String,
+        arguments: [String],
+        timeout: TimeInterval = 2
+    ) -> String {
         let process = Process()
         let pipe = Pipe()
 
         process.executableURL = URL(fileURLWithPath: launchPath)
         process.arguments = arguments
         process.standardOutput = pipe
-        process.standardError = Pipe()
+        process.standardError = FileHandle.nullDevice
 
         do {
             try process.run()
-            process.waitUntilExit()
+            let deadline = Date().addingTimeInterval(timeout)
+            while process.isRunning && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            if process.isRunning {
+                process.terminate()
+                process.waitUntilExit()
+                return ""
+            }
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             return String(data: data, encoding: .utf8) ?? ""
         } catch {

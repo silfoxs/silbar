@@ -272,6 +272,14 @@ private struct SettingsView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(updateManager.isBusy)
+
+                if updateManager.phase == .downloading {
+                    Button("取消") {
+                        updateManager.cancelDownload()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
             }
 
             if updateManager.phase == .downloading {

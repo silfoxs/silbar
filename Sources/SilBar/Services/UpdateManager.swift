@@ -18,12 +18,12 @@ final class UpdateManager: NSObject, ObservableObject {
         let version: String
         let tagName: String
         let downloadURL: URL
-        let expectedSHA256: String?
+        let expectedSHA256: String
 
         var id: String { tagName }
     }
 
-    private struct GitHubRelease: Decodable, Sendable {
+    struct GitHubRelease: Decodable, Sendable {
         struct Asset: Decodable, Sendable {
             let name: String
             let browserDownloadURL: URL
@@ -62,11 +62,19 @@ final class UpdateManager: NSObject, ObservableObject {
 
     private let repository = "silfoxs/silbar"
     private var downloadingRelease: Release?
+    private var downloadTask: URLSessionDownloadTask?
     private lazy var downloadSession = URLSession(
-        configuration: .ephemeral,
+        configuration: Self.downloadConfiguration,
         delegate: self,
         delegateQueue: nil
     )
+
+    private static let downloadConfiguration: URLSessionConfiguration = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 15
+        configuration.timeoutIntervalForResource = 300
+        return configuration
+    }()
 
     override init() {
         currentVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
@@ -89,6 +97,7 @@ final class UpdateManager: NSObject, ObservableObject {
             var request = URLRequest(
                 url: URL(string: "https://api.github.com/repos/\(repository)/releases/latest")!
             )
+            request.timeoutInterval = 15
             request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
             request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
             request.setValue("SilBar/\(currentVersion)", forHTTPHeaderField: "User-Agent")
@@ -113,12 +122,15 @@ final class UpdateManager: NSObject, ObservableObject {
             guard let asset = Self.preferredDiskImage(in: githubRelease.assets) else {
                 throw UpdateError.missingInstaller
             }
+            guard let expectedSHA256 = Self.normalizedSHA256(asset.digest) else {
+                throw UpdateError.missingChecksum
+            }
 
             let release = Release(
                 version: latestVersion,
                 tagName: githubRelease.tagName,
                 downloadURL: asset.browserDownloadURL,
-                expectedSHA256: asset.digest?.replacingOccurrences(of: "sha256:", with: "")
+                expectedSHA256: expectedSHA256
             )
             phase = .updateAvailable
             statusMessage = "发现新版本 \(latestVersion)"
@@ -138,17 +150,37 @@ final class UpdateManager: NSObject, ObservableObject {
         statusMessage = "正在下载 SilBar \(release.version)…"
 
         var request = URLRequest(url: release.downloadURL)
+        request.timeoutInterval = 300
         request.setValue("SilBar/\(currentVersion)", forHTTPHeaderField: "User-Agent")
-        downloadSession.downloadTask(with: request).resume()
+        let task = downloadSession.downloadTask(with: request)
+        downloadTask = task
+        task.resume()
+    }
+
+    func cancelDownload() {
+        guard phase == .downloading else { return }
+
+        downloadTask?.cancel()
+        downloadTask = nil
+        downloadingRelease = nil
+        phase = .idle
+        statusMessage = "已取消更新"
+        downloadProgress = 0
     }
 
     private func finishDownload(at diskImageURL: URL) {
+        guard phase == .downloading else {
+            try? FileManager.default.removeItem(at: diskImageURL)
+            return
+        }
+
         guard let release = downloadingRelease else {
             try? FileManager.default.removeItem(at: diskImageURL)
             fail(UpdateError.invalidDownload)
             return
         }
 
+        downloadTask = nil
         downloadingRelease = nil
         downloadProgress = 1
         phase = .installing
@@ -191,6 +223,7 @@ final class UpdateManager: NSObject, ObservableObject {
     }
 
     private func fail(_ error: Error) {
+        downloadTask = nil
         phase = .failed
         statusMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         downloadingRelease = nil
@@ -201,20 +234,18 @@ final class UpdateManager: NSObject, ObservableObject {
         destinationAppURL: URL,
         expectedBundleIdentifier: String,
         expectedVersion: String,
-        expectedSHA256: String?
+        expectedSHA256: String
     ) throws -> PreparedUpdate {
-        if let expectedSHA256 {
-            let checksumOutput = try run(
-                "/usr/bin/shasum",
-                arguments: ["-a", "256", diskImageURL.path]
-            )
-            let actualSHA256 = String(data: checksumOutput, encoding: .utf8)?
-                .split(whereSeparator: { $0.isWhitespace })
-                .first
-                .map(String.init)
-            guard actualSHA256?.lowercased() == expectedSHA256.lowercased() else {
-                throw UpdateError.checksumMismatch
-            }
+        let checksumOutput = try run(
+            "/usr/bin/shasum",
+            arguments: ["-a", "256", diskImageURL.path]
+        )
+        let actualSHA256 = String(data: checksumOutput, encoding: .utf8)?
+            .split(whereSeparator: { $0.isWhitespace })
+            .first
+            .map(String.init)
+        guard actualSHA256?.lowercased() == expectedSHA256.lowercased() else {
+            throw UpdateError.checksumMismatch
         }
 
         let mountURL = try mount(diskImageURL: diskImageURL)
@@ -315,37 +346,57 @@ final class UpdateManager: NSObject, ObservableObject {
     }
 
     @discardableResult
-    nonisolated private static func run(_ executable: String, arguments: [String]) throws -> Data {
+    nonisolated private static func run(
+        _ executable: String,
+        arguments: [String],
+        timeout: TimeInterval = 30
+    ) throws -> Data {
         let process = Process()
         let outputPipe = Pipe()
-        let errorPipe = Pipe()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
         process.standardOutput = outputPipe
-        process.standardError = errorPipe
+        process.standardError = FileHandle.nullDevice
         try process.run()
-        process.waitUntilExit()
+
+        let deadline = Date().addingTimeInterval(timeout)
+        while process.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if process.isRunning {
+            process.terminate()
+            process.waitUntilExit()
+            throw UpdateError.commandTimedOut(executable)
+        }
 
         let output = outputPipe.fileHandleForReading.readDataToEndOfFile()
         guard process.terminationStatus == 0 else {
-            let message = String(
-                data: errorPipe.fileHandleForReading.readDataToEndOfFile(),
-                encoding: .utf8
-            )?.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw UpdateError.commandFailed(message ?? executable)
+            throw UpdateError.commandFailed(executable)
         }
         return output
     }
 
-    nonisolated private static func version(from tagName: String) -> String {
+    nonisolated static func version(from tagName: String) -> String {
         guard let firstDigit = tagName.firstIndex(where: { $0.isNumber }) else {
             return tagName
         }
         return String(tagName[firstDigit...])
     }
 
-    nonisolated private static func isNewer(_ candidate: String, than current: String) -> Bool {
+    nonisolated static func isNewer(_ candidate: String, than current: String) -> Bool {
         candidate.compare(current, options: .numeric) == .orderedDescending
+    }
+
+    nonisolated private static func normalizedSHA256(_ digest: String?) -> String? {
+        guard let digest else { return nil }
+        let value = digest
+            .replacingOccurrences(of: "sha256:", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard value.count == 64, value.allSatisfy({ $0.isHexDigit }) else {
+            return nil
+        }
+        return value
     }
 
     nonisolated private static func preferredDiskImage(in assets: [GitHubRelease.Asset]) -> GitHubRelease.Asset? {
@@ -383,10 +434,19 @@ final class UpdateManager: NSObject, ObservableObject {
     disk_image="$5"
     helper_directory="$6"
     backup_app="${destination_app}.update-backup"
+    deadline=$(( $(date +%s) + 60 ))
 
-    while kill -0 "$pid" 2>/dev/null; do
+    while kill -0 "$pid" 2>/dev/null && [ "$(date +%s)" -lt "$deadline" ]; do
       sleep 0.2
     done
+
+    if kill -0 "$pid" 2>/dev/null; then
+      hdiutil detach "$mount_point" -force >/dev/null 2>&1 || true
+      rm -f "$disk_image"
+      open -n "$destination_app"
+      rm -rf "$helper_directory"
+      exit 1
+    fi
 
     rm -rf "$backup_app"
     if ! mv "$destination_app" "$backup_app"; then
@@ -427,7 +487,8 @@ extension UpdateManager: URLSessionDownloadDelegate {
         guard totalBytesExpectedToWrite > 0 else { return }
         let progress = min(max(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite), 0), 1)
         Task { @MainActor [weak self] in
-            self?.downloadProgress = progress
+            guard let self, self.phase == .downloading else { return }
+            self.downloadProgress = progress
         }
     }
 
@@ -451,7 +512,8 @@ extension UpdateManager: URLSessionDownloadDelegate {
             }
         } catch {
             Task { @MainActor [weak self] in
-                self?.fail(error)
+                guard let self, self.phase == .downloading else { return }
+                self.fail(error)
             }
         }
     }
@@ -463,7 +525,8 @@ extension UpdateManager: URLSessionDownloadDelegate {
     ) {
         guard let error else { return }
         Task { @MainActor [weak self] in
-            self?.fail(error)
+            guard let self, self.phase == .downloading else { return }
+            self.fail(error)
         }
     }
 }
@@ -472,6 +535,7 @@ private enum UpdateError: LocalizedError {
     case invalidResponse
     case githubStatus(Int)
     case missingInstaller
+    case missingChecksum
     case invalidDownload
     case notRunningFromAppBundle
     case cannotMountInstaller
@@ -481,6 +545,7 @@ private enum UpdateError: LocalizedError {
     case checksumMismatch
     case destinationNotWritable
     case commandFailed(String)
+    case commandTimedOut(String)
 
     var errorDescription: String? {
         switch self {
@@ -490,6 +555,8 @@ private enum UpdateError: LocalizedError {
             status == 404 ? "暂未找到已发布的版本" : "检查更新失败（GitHub HTTP \(status)）"
         case .missingInstaller:
             "最新版本没有适用于当前 Mac 的 DMG 安装包"
+        case .missingChecksum:
+            "最新版本缺少有效的 SHA-256 校验值"
         case .invalidDownload:
             "下载状态无效，请重新检查更新"
         case .notRunningFromAppBundle:
@@ -508,6 +575,8 @@ private enum UpdateError: LocalizedError {
             "当前安装位置不可写，请确认当前用户有权限替换 SilBar.app"
         case .commandFailed(let message):
             "更新安装失败：\(message)"
+        case .commandTimedOut(let command):
+            "更新安装超时：\(command)"
         }
     }
 }

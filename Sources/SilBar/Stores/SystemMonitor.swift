@@ -8,8 +8,11 @@ final class SystemMonitor: ObservableObject {
     private let statsProvider = SystemStatsProvider()
     private let temperatureSampler = CPUTemperatureSampler()
     private let processSampler = ProcessSampler()
+    private let processSampleInterval: TimeInterval = 3
     private var timer: Timer?
     private var refreshTask: Task<Void, Never>?
+    private var lastProcessSampleAt: Date?
+    private var refreshGeneration = UUID()
 
     init() {
         Task { @MainActor in
@@ -35,6 +38,7 @@ final class SystemMonitor: ObservableObject {
         timer = nil
         refreshTask?.cancel()
         refreshTask = nil
+        refreshGeneration = UUID()
     }
 
     private func refresh() {
@@ -43,6 +47,18 @@ final class SystemMonitor: ObservableObject {
         }
 
         let previousHistory = snapshot.networkHistory
+        let refreshGeneration = self.refreshGeneration
+        let cachedTopNetworkApps = snapshot.topNetworkApps
+        let cachedTopMemoryApps = snapshot.topMemoryApps
+        let cachedTopCPUApps = snapshot.topCPUApps
+        let now = Date()
+        let shouldSampleProcesses = lastProcessSampleAt.map {
+            now.timeIntervalSince($0) >= processSampleInterval
+        } ?? true
+        if shouldSampleProcesses {
+            lastProcessSampleAt = now
+        }
+
         let networkSampler = networkSampler
         let statsProvider = statsProvider
         let temperatureSampler = temperatureSampler
@@ -54,9 +70,24 @@ final class SystemMonitor: ObservableObject {
             let cpuTemperatureCelsius = temperatureSampler.sampleCelsius()
             let memoryPercent = statsProvider.memoryPercent()
             let storagePercent = statsProvider.storagePercent()
-            let topMemoryApps = processSampler.topMemoryApps()
-            let topNetworkApps = processSampler.topNetworkApps()
-            let topCPUApps = processSampler.topCPUApps()
+            let processResults: (
+                network: [ProcessNetworkUsage],
+                memory: [ProcessMemoryUsage],
+                cpu: [ProcessCPUUsage]
+            )?
+            if shouldSampleProcesses {
+                processResults = (
+                    network: processSampler.topNetworkApps(),
+                    memory: processSampler.topMemoryApps(),
+                    cpu: processSampler.topCPUApps()
+                )
+            } else {
+                processResults = nil
+            }
+
+            let topNetworkApps = processResults?.network ?? cachedTopNetworkApps
+            let topMemoryApps = processResults?.memory ?? cachedTopMemoryApps
+            let topCPUApps = processResults?.cpu ?? cachedTopCPUApps
             let sample = NetworkSample(
                 timestamp: .now,
                 uploadBytesPerSecond: networkSpeed.upload,
@@ -64,6 +95,10 @@ final class SystemMonitor: ObservableObject {
             )
 
             await MainActor.run {
+                guard self.refreshGeneration == refreshGeneration else {
+                    return
+                }
+
                 var history = previousHistory
                 history.append(sample)
                 if history.count > 36 {

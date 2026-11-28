@@ -28,6 +28,9 @@ jobs:
           xcodebuild -version
           swift --version
 
+      - name: Run tests
+        run: swift test
+
       - name: Resolve build environment overrides
         env:
           APP_VERSION_OVERRIDE: ${{ vars.APP_VERSION }}
