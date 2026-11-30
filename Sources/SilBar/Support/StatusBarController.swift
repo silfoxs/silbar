@@ -17,7 +17,7 @@ final class StatusBarController: NSObject {
     private let clipboardHostingView: NSHostingView<ClipboardStatusIcon>
     private let mainHostingView: NSHostingView<MainStatusIcon>
     private var metricItems: [StatusBarMetricKind: MetricStatusItem] = [:]
-    private var visibleMetricKinds: [StatusBarMetricKind] = []
+    private var metricOrder: [StatusBarMetricKind] = []
     private var snapshotCancellable: AnyCancellable?
     private var preferencesCancellable: AnyCancellable?
     private var localEventMonitor: Any?
@@ -159,9 +159,12 @@ final class StatusBarController: NSObject {
         }
 
         metricItems.removeAll()
-        visibleMetricKinds = currentVisibleMetricKinds()
+        metricOrder = StatusBarPreferences.orderedMetricKinds()
 
-        for kind in visibleMetricKinds.reversed() {
+        // Keep disabled items alive so enabling one later restores it to the
+        // existing SilBar group instead of creating a new item at the end of
+        // the menu bar.
+        for kind in metricOrder.reversed() {
             let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
             item.autosaveName = "SilBar.metric.\(kind.rawValue)"
             item.isVisible = true
@@ -206,27 +209,28 @@ final class StatusBarController: NSObject {
     private func updateStatusItems(with snapshot: MetricSnapshot) {
         clipboardStatusItem.isVisible = StatusBarPreferences.isClipboardHistoryEnabled()
 
-        let currentKinds = currentVisibleMetricKinds()
-        if currentKinds != visibleMetricKinds {
+        let currentOrder = StatusBarPreferences.orderedMetricKinds()
+        if currentOrder != metricOrder {
             rebuildMetricStatusItems()
         }
 
-        for kind in visibleMetricKinds {
+        for kind in metricOrder {
             guard let metricItem = metricItems[kind] else {
+                continue
+            }
+
+            metricItem.item.isVisible = kind.isEnabled
+            guard kind.isEnabled else {
+                metricItem.item.length = 0
                 continue
             }
 
             metricItem.hostingView.rootView = StatusBarMetricContent(kind: kind, snapshot: snapshot)
             metricItem.hostingView.layoutSubtreeIfNeeded()
-            metricItem.item.isVisible = true
 
             let fittingWidth = metricItem.hostingView.fittingSize.width
             metricItem.item.length = max(kind.minimumWidth, fittingWidth + 8)
         }
-    }
-
-    private func currentVisibleMetricKinds() -> [StatusBarMetricKind] {
-        StatusBarPreferences.orderedMetricKinds().filter(\.isEnabled)
     }
 
     @objc private func toggleMainPanel(_ sender: Any?) {
