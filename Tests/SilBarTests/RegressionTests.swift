@@ -139,6 +139,23 @@ struct RegressionTests {
         let data = try LocalCommand.run("/usr/bin/head", arguments: ["-c", "262144", "/dev/zero"], timeout: .seconds(2))
         #expect(data.count == 262_144)
     }
+
+    @Test func testTemperatureDecodesLittleEndianFloatAndAveragesPlausibleSensors() throws {
+        let flt = try #require(CPUTemperatureSampler.decodeSMCTemperature(type: "flt ", bytes: [0x39, 0x62, 0x46, 0x42]))
+        #expect(abs(flt - 49.59592) < 0.01)
+
+        let previouslyBogus112 = try #require(
+            CPUTemperatureSampler.decodeSMCTemperature(type: "flt ", bytes: [0x42, 0xe0, 0x46, 0x42])
+        )
+        #expect(abs(previouslyBogus112 - 49.719) < 0.01)
+
+        let sp78 = try #require(CPUTemperatureSampler.decodeSMCTemperature(type: "sp78", bytes: [0x32, 0x80]))
+        #expect(sp78 == 50.5)
+
+        let average = try #require(CPUTemperatureSampler.averageTemperature([0, 48, 52, 200]))
+        #expect(average == 50)
+        #expect(CPUTemperatureSampler.averageTemperature([0, 150]) == nil)
+    }
 }
 
 @MainActor

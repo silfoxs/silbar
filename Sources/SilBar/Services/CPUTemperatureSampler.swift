@@ -6,43 +6,65 @@ actor CPUTemperatureSampler {
     private let preferredKeys = [
         "Tp09", "Tp0T", "Tp0P", "Tp0E", "Tp0F", "Tp0H",
         "Tp01", "Tp05", "Tp0D", "Tp0d", "Tp1h", "Tp2h",
+        "Te05", "Te06", "Te09", "Te0A",
         "TC0P", "TC0E", "TC0D", "TC0F", "TC0H", "TC0p",
         "TCXC", "TCXc", "TC0C", "TC1C", "TC2C", "TC3C"
     ]
-    private var discoveredKey: String?
+    private var discoveredKeys: [String] = []
     private var nextDiscovery = ContinuousClock.now
 
     func sampleCelsius() -> Double? {
         sampleSMCCelsius() ?? sampleHIDCelsius()
     }
 
+    nonisolated static func averageTemperature(_ readings: [Double]) -> Double? {
+        let valid = readings.filter(\.isPlausibleTemperature)
+        guard !valid.isEmpty else { return nil }
+        return valid.reduce(0, +) / Double(valid.count)
+    }
+
+    nonisolated static func decodeSMCTemperature(type: String, bytes: [UInt8]) -> Double? {
+        SMCReadData(type: fourCharCode(type), bytes: bytes).decodedTemperature()
+    }
+
     private func sampleSMCCelsius() -> Double? {
-        guard discoveredKey != nil || ContinuousClock.now >= nextDiscovery else { return nil }
+        guard !discoveredKeys.isEmpty || ContinuousClock.now >= nextDiscovery else { return nil }
         guard let connection = SMCConnection.open() else {
             nextDiscovery = ContinuousClock.now + .seconds(60)
-            discoveredKey = nil
+            discoveredKeys = []
             return nil
         }
         defer {
             connection.close()
         }
 
-        if let discoveredKey, let value = connection.readTemperature(key: discoveredKey), value.isPlausibleTemperature {
-            return value
-        }
-
-        discoveredKey = nil
-        nextDiscovery = ContinuousClock.now + .seconds(60)
-        for key in preferredKeys {
-            if let value = connection.readTemperature(key: key), value.isPlausibleTemperature {
-                discoveredKey = key
-                return value
+        if !discoveredKeys.isEmpty {
+            let values = discoveredKeys.compactMap { connection.readTemperature(key: $0) }
+            if let average = Self.averageTemperature(values) {
+                return average
             }
         }
 
-        if let match = connection.discoverTemperature().first {
-            discoveredKey = match.key
-            return match.value
+        discoveredKeys = []
+        nextDiscovery = ContinuousClock.now + .seconds(60)
+
+        var matchedKeys: [String] = []
+        var matchedValues: [Double] = []
+        for key in preferredKeys {
+            if let value = connection.readTemperature(key: key), value.isPlausibleTemperature {
+                matchedKeys.append(key)
+                matchedValues.append(value)
+            }
+        }
+        if let average = Self.averageTemperature(matchedValues) {
+            discoveredKeys = matchedKeys
+            return average
+        }
+
+        let discovered = connection.discoverTemperature()
+        if let average = Self.averageTemperature(discovered.map(\.value)) {
+            discoveredKeys = discovered.map(\.key)
+            return average
         }
 
         return nil
@@ -108,7 +130,7 @@ private final class AppleSiliconHIDTemperatureReader {
             cpuValues.append(value)
         }
 
-        return cpuValues.max()
+        return CPUTemperatureSampler.averageTemperature(cpuValues)
     }
 
     private func productName(for service: IOHIDServiceClientRef) -> String? {
@@ -195,47 +217,7 @@ private final class SMCConnection {
     }
 
     func readTemperature(key: String) -> Double? {
-        guard let data = readKey(key), data.bytes.count >= 2 else {
-            return nil
-        }
-
-        switch data.type {
-        case fourCharCode("flt "):
-            guard data.bytes.count >= 4 else {
-                return nil
-            }
-            let raw = UInt32(data.bytes[0]) << 24
-                | UInt32(data.bytes[1]) << 16
-                | UInt32(data.bytes[2]) << 8
-                | UInt32(data.bytes[3])
-            return Double(Float(bitPattern: raw))
-        case fourCharCode("sp1e"):
-            return data.unsignedFixedPoint(scale: 16_384)
-        case fourCharCode("sp3c"):
-            return data.unsignedFixedPoint(scale: 4_096)
-        case fourCharCode("sp4b"):
-            return data.unsignedFixedPoint(scale: 2_048)
-        case fourCharCode("sp5a"):
-            return data.unsignedFixedPoint(scale: 1_024)
-        case fourCharCode("sp69"):
-            return data.unsignedFixedPoint(scale: 512)
-        case fourCharCode("sp78"):
-            return data.signedFixedPoint(scale: 256)
-        case fourCharCode("sp87"):
-            return data.signedFixedPoint(scale: 128)
-        case fourCharCode("sp96"):
-            return data.signedFixedPoint(scale: 64)
-        case fourCharCode("spa5"):
-            return data.unsignedFixedPoint(scale: 32)
-        case fourCharCode("spb4"):
-            return data.signedFixedPoint(scale: 16)
-        case fourCharCode("spf0"):
-            return data.signedFixedPoint(scale: 1)
-        case fourCharCode("fpe2"):
-            return data.fpe2Value()
-        default:
-            return nil
-        }
+        readKey(key)?.decodedTemperature()
     }
 
     func discoverTemperature() -> [(key: String, value: Double)] {
@@ -247,7 +229,7 @@ private final class SMCConnection {
         for index in 0..<min(count, 4_096) {
             guard
                 let key = key(at: index),
-                key.hasPrefix("Tp") || key.hasPrefix("TC"),
+                key.hasPrefix("Tp") || key.hasPrefix("Te") || key.hasPrefix("TC"),
                 let value = readTemperature(key: key),
                 value.isPlausibleTemperature
             else {
@@ -387,6 +369,50 @@ private struct SMCKeyInfo {
 }
 
 private extension SMCReadData {
+    func decodedTemperature() -> Double? {
+        guard bytes.count >= 2 else {
+            return nil
+        }
+
+        switch type {
+        case fourCharCode("flt "):
+            guard bytes.count >= 4 else {
+                return nil
+            }
+            let raw = UInt32(bytes[0])
+                | UInt32(bytes[1]) << 8
+                | UInt32(bytes[2]) << 16
+                | UInt32(bytes[3]) << 24
+            return Double(Float(bitPattern: raw))
+        case fourCharCode("sp1e"):
+            return unsignedFixedPoint(scale: 16_384)
+        case fourCharCode("sp3c"):
+            return unsignedFixedPoint(scale: 4_096)
+        case fourCharCode("sp4b"):
+            return unsignedFixedPoint(scale: 2_048)
+        case fourCharCode("sp5a"):
+            return unsignedFixedPoint(scale: 1_024)
+        case fourCharCode("sp69"):
+            return unsignedFixedPoint(scale: 512)
+        case fourCharCode("sp78"):
+            return signedFixedPoint(scale: 256)
+        case fourCharCode("sp87"):
+            return signedFixedPoint(scale: 128)
+        case fourCharCode("sp96"):
+            return signedFixedPoint(scale: 64)
+        case fourCharCode("spa5"):
+            return unsignedFixedPoint(scale: 32)
+        case fourCharCode("spb4"):
+            return signedFixedPoint(scale: 16)
+        case fourCharCode("spf0"):
+            return signedFixedPoint(scale: 1)
+        case fourCharCode("fpe2"):
+            return fpe2Value()
+        default:
+            return nil
+        }
+    }
+
     func unsignedFixedPoint(scale: Double) -> Double? {
         guard bytes.count >= 2 else {
             return nil
