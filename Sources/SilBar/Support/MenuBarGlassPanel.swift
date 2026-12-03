@@ -11,8 +11,12 @@ final class MenuBarGlassPanelController {
     private let panelWidth: CGFloat
     private let fixedHeight: CGFloat?
     private weak var anchorButton: NSStatusBarButton?
+    private var anchoredOriginX: CGFloat?
+    private var anchoredTopY: CGFloat?
     private var measuredContentHeight: CGFloat?
     private var isUpdatingFrame = false
+    private var isPendingReveal = false
+    private var pendingRevealAnimated = true
     private var pendingSizeUpdate = false
     private var visibilityGeneration = 0
 
@@ -37,7 +41,7 @@ final class MenuBarGlassPanelController {
         self.fixedHeight = fixedHeight
 
         let initialMaxHeight = Self.maxAllowedHeight(for: NSScreen.main)
-        let layoutState = PanelLayoutState(maxHeight: initialMaxHeight)
+        let layoutState = PanelLayoutState(maxHeight: initialMaxHeight, width: width)
         self.layoutState = layoutState
 
         let initialHeight = fixedHeight ?? min(480, initialMaxHeight)
@@ -60,40 +64,44 @@ final class MenuBarGlassPanelController {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         panel.animationBehavior = .none
 
-        let glassView = NSGlassEffectView(frame: NSRect(origin: .zero, size: initialRect.size))
-        glassView.style = .clear
+        let contentFrame = NSRect(origin: .zero, size: initialRect.size)
+        let contentView = NSView(frame: contentFrame)
+
+        let glassView = NSGlassEffectView(frame: contentFrame)
+        glassView.style = .regular
         glassView.cornerRadius = cornerRadius
         glassView.autoresizingMask = [.width, .height]
+        contentView.addSubview(glassView)
 
         let hostingView = NSHostingView(rootView: AnyView(EmptyView()))
+        hostingView.sizingOptions = []
+        hostingView.frame = contentFrame
         hostingView.autoresizingMask = [.width, .height]
-        glassView.contentView = hostingView
-        panel.contentView = glassView
+        contentView.addSubview(hostingView)
+        panel.contentView = contentView
 
         self.panel = panel
         self.glassView = glassView
         self.hostingView = hostingView
 
+        let content: AnyView
         if let fixedHeight {
-            hostingView.rootView = AnyView(
-                rootView
-                    .frame(width: width, height: fixedHeight, alignment: .top)
-                    .containerBackground(.clear, for: .window)
+            content = AnyView(
+                FixedPanelContainer(height: fixedHeight, layoutState: layoutState, content: rootView)
             )
         } else if managesScroll {
-            hostingView.rootView = AnyView(
+            content = AnyView(
                 SelfManagedPanelContainer(
-                    width: width,
                     layoutState: layoutState,
-                    content: rootView
+                    content: rootView,
+                    dismiss: { [weak self] in self?.close(animated: true) }
                 ) { [weak self] contentHeight in
                     self?.handleContentHeightChange(contentHeight)
                 }
             )
         } else {
-            hostingView.rootView = AnyView(
+            content = AnyView(
                 AutoSizedScrollContainer(
-                    width: width,
                     layoutState: layoutState,
                     content: rootView
                 ) { [weak self] contentHeight in
@@ -101,6 +109,11 @@ final class MenuBarGlassPanelController {
                 }
             )
         }
+        hostingView.rootView = AnyView(
+            content
+                .foregroundStyle(Color.primary, Color.primary.opacity(0.84))
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        )
 
         panel.onCancel = { [weak self] in
             self?.close(animated: true)
@@ -110,36 +123,36 @@ final class MenuBarGlassPanelController {
     func show(relativeTo button: NSStatusBarButton, animated: Bool = true) {
         anchorButton = button
         visibilityGeneration += 1
+        let expectedGeneration = visibilityGeneration
+        glassView.alphaValue = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? 1 : 0.94
 
         let screen = button.window?.screen ?? NSScreen.main
-        layoutState.maxHeight = Self.maxAllowedHeight(for: screen)
+        updateLayoutLimits(for: screen)
+        updateAnchorOrigin(relativeTo: button, screen: screen)
 
-        let targetFrame = computedFrame(relativeTo: button, screen: screen)
-        if animated {
-            let startFrame = NSRect(
-                x: targetFrame.origin.x,
-                y: targetFrame.origin.y + 6,
-                width: targetFrame.width,
-                height: targetFrame.height
-            )
+        if fixedHeight == nil, measuredContentHeight == nil {
+            isPendingReveal = true
+            pendingRevealAnimated = animated
             panel.alphaValue = 0
-            panel.setFrame(startFrame, display: false)
+            panel.setFrame(computedFrame(for: screen), display: false)
             panel.orderFrontRegardless()
+            hostingView.layoutSubtreeIfNeeded()
 
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.14
-                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                panel.animator().alphaValue = 1
-                panel.animator().setFrame(targetFrame, display: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                guard let self, self.isPendingReveal, self.visibilityGeneration == expectedGeneration else {
+                    return
+                }
+                self.revealPendingPanel()
             }
-        } else {
-            panel.alphaValue = 1
-            panel.setFrame(targetFrame, display: true)
-            panel.orderFrontRegardless()
+            return
         }
+
+        isPendingReveal = false
+        revealPanel(for: screen, animated: animated)
     }
 
     func close(animated: Bool = true) {
+        isPendingReveal = false
         guard panel.isVisible else {
             return
         }
@@ -147,7 +160,7 @@ final class MenuBarGlassPanelController {
         visibilityGeneration += 1
         let expectedGeneration = visibilityGeneration
 
-        if animated {
+        if animated, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.1
                 context.timingFunction = CAMediaTimingFunction(name: .easeIn)
@@ -169,6 +182,33 @@ final class MenuBarGlassPanelController {
         }
     }
 
+    private func revealPendingPanel() {
+        guard isPendingReveal else { return }
+        isPendingReveal = false
+        let screen = anchorButton?.window?.screen ?? panel.screen ?? NSScreen.main
+        revealPanel(for: screen, animated: pendingRevealAnimated)
+    }
+
+    private func revealPanel(for screen: NSScreen?, animated: Bool) {
+        let targetFrame = computedFrame(for: screen)
+        if animated, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            panel.alphaValue = 0
+            panel.setFrame(targetFrame, display: true)
+            panel.orderFrontRegardless()
+
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.11
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel.animator().alphaValue = 1
+            }
+        } else {
+            panel.alphaValue = 1
+            panel.setFrame(targetFrame, display: true)
+            panel.orderFrontRegardless()
+        }
+        panel.makeKey()
+    }
+
     private func handleContentHeightChange(_ newHeight: CGFloat) {
         let roundedHeight = ceil(newHeight)
         guard roundedHeight > 0 else {
@@ -176,11 +216,20 @@ final class MenuBarGlassPanelController {
         }
 
         if let previous = measuredContentHeight, abs(previous - roundedHeight) < 1 {
+            if isPendingReveal {
+                revealPendingPanel()
+            }
             return
         }
 
         measuredContentHeight = roundedHeight
-        scheduleSizeUpdate()
+        if isPendingReveal {
+            revealPendingPanel()
+            return
+        }
+        if panel.isVisible {
+            scheduleSizeUpdate()
+        }
     }
 
     private func scheduleSizeUpdate() {
@@ -194,56 +243,52 @@ final class MenuBarGlassPanelController {
                 return
             }
             self.pendingSizeUpdate = false
-            self.updateSizeIfNeeded(animated: true)
+            self.updateSizeIfNeeded()
         }
     }
 
-    private func updateSizeIfNeeded(animated: Bool) {
-        guard panel.isVisible, !isUpdatingFrame else {
+    private func updateSizeIfNeeded() {
+        guard panel.isVisible, !isPendingReveal, !isUpdatingFrame else {
             return
         }
 
         let screen = anchorButton?.window?.screen ?? panel.screen ?? NSScreen.main
-        layoutState.maxHeight = Self.maxAllowedHeight(for: screen)
+        updateLayoutLimits(for: screen)
 
-        let targetHeight = resolvedHeight(for: screen)
-        let currentFrame = panel.frame
-        guard abs(currentFrame.height - targetHeight) >= 1 else {
-            return
-        }
+        let updatedFrame = computedFrame(for: screen)
+        guard updatedFrame != panel.frame else { return }
 
         isUpdatingFrame = true
         defer { isUpdatingFrame = false }
 
-        let visibleFrame = screen?.visibleFrame
-        let minY = (visibleFrame?.minY ?? 0) + Self.screenEdgeMargin
-        let newY = max(minY, currentFrame.maxY - targetHeight)
-        let updatedFrame = NSRect(
-            x: currentFrame.origin.x,
-            y: newY.rounded(),
-            width: panelWidth,
-            height: targetHeight
-        )
-
-        if animated {
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.14
-                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                panel.animator().setFrame(updatedFrame, display: true)
-            }
-        } else {
-            panel.setFrame(updatedFrame, display: true)
-        }
+        panel.setFrame(updatedFrame, display: true)
     }
 
-    private func computedFrame(relativeTo button: NSStatusBarButton, screen: NSScreen?) -> NSRect {
+    func repositionForScreenChange() {
+        guard panel.isVisible else { return }
+        let screen = anchorButton?.window?.screen ?? panel.screen ?? NSScreen.main
+        updateLayoutLimits(for: screen)
+        if let anchorButton {
+            updateAnchorOrigin(relativeTo: anchorButton, screen: screen)
+        }
+        updateSizeIfNeeded()
+    }
+
+    private func updateLayoutLimits(for screen: NSScreen?) {
+        let maxHeight = Self.maxAllowedHeight(for: screen)
+        if layoutState.maxHeight != maxHeight { layoutState.maxHeight = maxHeight }
+        let width = min(panelWidth, (screen?.visibleFrame.width ?? panelWidth + 16) - Self.screenEdgeMargin * 2)
+        if layoutState.width != width { layoutState.width = width }
+    }
+
+    private func updateAnchorOrigin(relativeTo button: NSStatusBarButton, screen: NSScreen?) {
         let visibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let height = resolvedHeight(for: screen)
+        let panelWidth = layoutState.width
 
         guard let statusWindow = button.window else {
-            let x = visibleFrame.maxX - panelWidth - 12
-            let y = visibleFrame.maxY - height - Self.menuBarGap
-            return NSRect(x: x, y: max(visibleFrame.minY + Self.screenEdgeMargin, y), width: panelWidth, height: height)
+            anchoredOriginX = (visibleFrame.maxX - panelWidth - 12).rounded()
+            anchoredTopY = (visibleFrame.maxY - Self.menuBarGap).rounded()
+            return
         }
 
         let buttonFrameInWindow = button.convert(button.bounds, to: nil)
@@ -255,7 +300,21 @@ final class MenuBarGlassPanelController {
             visibleFrame.maxX - panelWidth - Self.screenEdgeMargin
         )
 
-        let topY = min(buttonFrameOnScreen.minY, visibleFrame.maxY) - Self.menuBarGap
+        anchoredOriginX = clampedX.rounded()
+        anchoredTopY = (min(buttonFrameOnScreen.minY, visibleFrame.maxY) - Self.menuBarGap).rounded()
+    }
+
+    private func computedFrame(for screen: NSScreen?) -> NSRect {
+        let visibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let height = resolvedHeight(for: screen)
+        let panelWidth = layoutState.width
+
+        let originX = anchoredOriginX ?? (visibleFrame.maxX - panelWidth - 12).rounded()
+        let topY = anchoredTopY ?? (visibleFrame.maxY - Self.menuBarGap).rounded()
+        let clampedX = min(
+            max(originX, visibleFrame.minX + Self.screenEdgeMargin),
+            visibleFrame.maxX - panelWidth - Self.screenEdgeMargin
+        )
         let clampedY = max(visibleFrame.minY + Self.screenEdgeMargin, topY - height)
 
         return NSRect(
@@ -294,9 +353,11 @@ final class MenuBarGlassPanelController {
 @MainActor
 private final class PanelLayoutState: ObservableObject {
     @Published var maxHeight: CGFloat
+    @Published var width: CGFloat
 
-    init(maxHeight: CGFloat) {
+    init(maxHeight: CGFloat, width: CGFloat) {
         self.maxHeight = maxHeight
+        self.width = width
     }
 }
 
@@ -306,6 +367,10 @@ private struct PanelMaxHeightKey: EnvironmentKey {
 
 private struct ReportPanelContentHeightKey: EnvironmentKey {
     static let defaultValue: @MainActor (CGFloat) -> Void = { _ in }
+}
+
+private struct DismissPanelKey: EnvironmentKey {
+    static let defaultValue: @MainActor () -> Void = {}
 }
 
 extension EnvironmentValues {
@@ -318,51 +383,63 @@ extension EnvironmentValues {
         get { self[ReportPanelContentHeightKey.self] }
         set { self[ReportPanelContentHeightKey.self] = newValue }
     }
+
+    var dismissPanel: @MainActor () -> Void {
+        get { self[DismissPanelKey.self] }
+        set { self[DismissPanelKey.self] = newValue }
+    }
+}
+
+private struct FixedPanelContainer<Content: View>: View {
+    let height: CGFloat
+    @ObservedObject var layoutState: PanelLayoutState
+    let content: Content
+
+    var body: some View {
+        content
+            .frame(width: layoutState.width, height: min(height, layoutState.maxHeight), alignment: .top)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .containerBackground(.clear, for: .window)
+    }
 }
 
 private struct SelfManagedPanelContainer<Content: View>: View {
-    let width: CGFloat
     @ObservedObject var layoutState: PanelLayoutState
     let content: Content
+    let dismiss: @MainActor () -> Void
     let onContentHeightChange: @MainActor (CGFloat) -> Void
 
     var body: some View {
         content
-            .frame(width: width, alignment: .top)
+            .frame(width: layoutState.width, alignment: .top)
+            .frame(maxHeight: .infinity, alignment: .top)
             .environment(\.panelMaxHeight, layoutState.maxHeight)
             .environment(\.reportPanelContentHeight, onContentHeightChange)
+            .environment(\.dismissPanel, dismiss)
             .containerBackground(.clear, for: .window)
     }
 }
 
 private struct AutoSizedScrollContainer<Content: View>: View {
-    let width: CGFloat
     @ObservedObject var layoutState: PanelLayoutState
     let content: Content
     let onContentHeightChange: (CGFloat) -> Void
 
-    @State private var contentHeight: CGFloat = 0
-
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
             content
-                .frame(width: width, alignment: .top)
+                .frame(width: layoutState.width, alignment: .top)
                 .fixedSize(horizontal: false, vertical: true)
                 .onGeometryChange(for: CGFloat.self) { proxy in
                     proxy.size.height
                 } action: { newHeight in
-                    contentHeight = newHeight
                     onContentHeightChange(newHeight)
                 }
         }
         .scrollBounceBehavior(.basedOnSize, axes: .vertical)
         .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
-        .frame(
-            width: width,
-            height: contentHeight > 0 ? min(max(contentHeight, 120), layoutState.maxHeight) : nil,
-            alignment: .top
-        )
-        .frame(maxHeight: layoutState.maxHeight, alignment: .top)
+        .frame(width: layoutState.width, alignment: .top)
+        .frame(maxHeight: .infinity, alignment: .top)
         .containerBackground(.clear, for: .window)
     }
 }

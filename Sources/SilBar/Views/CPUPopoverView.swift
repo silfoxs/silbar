@@ -19,17 +19,16 @@ struct CPUPopoverView: View {
             Label("CPU 监控", systemImage: "cpu")
                 .font(.headline)
             Spacer()
-            if let temp = monitor.snapshot.cpuTemperatureCelsius {
-                HStack(spacing: 4) {
-                    Image(systemName: "thermometer.medium")
-                        .foregroundStyle(.red)
-                    Text("\(Int(temp))°C")
-                        .font(.callout.weight(.medium))
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .lightBackground(cornerRadius: 8)
+            HStack(spacing: 4) {
+                Image(systemName: "thermometer.medium")
+                    .foregroundStyle(.red)
+                Text(monitor.snapshot.cpuTemperatureCelsius.map { "\(Int($0.rounded()))°C" } ?? "-%")
+                    .font(.callout.weight(.medium))
+                    .monospacedDigit()
             }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .lightBackground(cornerRadius: 8)
         }
     }
 
@@ -39,8 +38,11 @@ struct CPUPopoverView: View {
                 .font(.headline)
 
             let cores = monitor.snapshot.coreUsages
+            if !cores.isEmpty, let status = monitor.snapshot.cpu.statusText {
+                Text(status).font(.caption).foregroundStyle(.secondary)
+            }
             if cores.isEmpty {
-                Text("采样中...")
+                Text(monitor.snapshot.cpu.statusText ?? "暂无采样数据")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 48, alignment: .center)
@@ -67,7 +69,9 @@ struct CPUPopoverView: View {
                     name: $0.name,
                     primary: String(format: "%.1f%%", $0.cpuPercent)
                 )
-            }
+            },
+            sampleStatus: monitor.snapshot.cpuProcesses.statusText,
+            subtitle: "每个逻辑核心为 100%，多核进程可超过 100%"
         )
     }
 }
@@ -92,7 +96,7 @@ private struct CoreUsageCell: View {
                         .font(.system(size: 10, weight: .semibold, design: .rounded))
                         .monospacedDigit()
 
-                    Text("Core \(index)")
+                    Text("核心 \(index)")
                         .font(.system(size: 7, weight: .medium))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)

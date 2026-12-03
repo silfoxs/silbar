@@ -1,58 +1,56 @@
 import Darwin
 import Foundation
 
-final class SystemStatsProvider: @unchecked Sendable {
+struct SystemStatsProvider {
     private var previousCPUInfo: [CPUInfo]?
 
-    struct CPUUsage {
+    struct CPUUsage: Sendable {
         let overall: Double
         let cores: [Double]
     }
 
-    func cpuUsage() -> CPUUsage {
+    mutating func cpuUsage() -> CPUUsage? {
         let current = readCPUInfo()
-        defer {
-            previousCPUInfo = current
-        }
-
-        guard let previousCPUInfo, previousCPUInfo.count == current.count else {
-            return CPUUsage(overall: 0, cores: [])
-        }
-
-        let usages = zip(previousCPUInfo, current).compactMap { previous, current -> Double? in
-            let user = current.user >= previous.user ? current.user - previous.user : 0
-            let system = current.system >= previous.system ? current.system - previous.system : 0
-            let nice = current.nice >= previous.nice ? current.nice - previous.nice : 0
-            let idle = current.idle >= previous.idle ? current.idle - previous.idle : 0
-            let total = user + system + nice + idle
-
-            guard total > 0 else {
-                return nil
-            }
-
-            return Double(user + system + nice) / Double(total) * 100
-        }
-
-        let overall = usages.isEmpty ? 0 : usages.reduce(0, +) / Double(usages.count)
-        return CPUUsage(overall: overall, cores: usages)
+        guard !current.isEmpty else { return nil }
+        defer { previousCPUInfo = current }
+        guard let previousCPUInfo else { return nil }
+        return Self.usage(from: previousCPUInfo, to: current)
     }
 
-    func memoryPercent() -> Double {
+    static func usage(from previous: [CPUInfo], to current: [CPUInfo]) -> CPUUsage? {
+        guard previous.count == current.count else { return nil }
+        var totalBusy: UInt64 = 0
+        var totalTicks: UInt64 = 0
+        let cores = zip(previous, current).map { old, new in
+            // Mach exposes 32-bit unsigned ticks through integer_t slots.
+            let busy = UInt64(new.user &- old.user) + UInt64(new.system &- old.system) + UInt64(new.nice &- old.nice)
+            let ticks = busy + UInt64(new.idle &- old.idle)
+            totalBusy += busy
+            totalTicks += ticks
+            return ticks == 0 ? 0 : Double(busy) / Double(ticks) * 100
+        }
+        guard totalTicks > 0 else { return nil }
+        return CPUUsage(overall: Double(totalBusy) / Double(totalTicks) * 100, cores: cores)
+    }
+
+    func memoryPercent() -> Double? {
+        let host = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, host) }
         var stats = vm_statistics64()
         var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size)
 
         let result = withUnsafeMutablePointer(to: &stats) { pointer in
             pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { reboundPointer in
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, reboundPointer, &count)
+                host_statistics64(host, HOST_VM_INFO64, reboundPointer, &count)
             }
         }
 
         guard result == KERN_SUCCESS else {
-            return 0
+            return nil
         }
 
         var hostPageSize = vm_size_t(0)
-        host_page_size(mach_host_self(), &hostPageSize)
+        guard host_page_size(host, &hostPageSize) == KERN_SUCCESS else { return nil }
         let pageSize = UInt64(hostPageSize)
         let active = UInt64(stats.active_count) * pageSize
         let wired = UInt64(stats.wire_count) * pageSize
@@ -65,13 +63,13 @@ final class SystemStatsProvider: @unchecked Sendable {
         let total = used + inactive + speculative + free
 
         guard total > 0 else {
-            return 0
+            return nil
         }
 
         return Double(used) / Double(total) * 100
     }
 
-    func storagePercent() -> Double {
+    func storagePercent() -> Double? {
         do {
             let values = try URL(fileURLWithPath: NSHomeDirectory())
                 .resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeTotalCapacityKey])
@@ -80,22 +78,24 @@ final class SystemStatsProvider: @unchecked Sendable {
                 let total = values.volumeTotalCapacity,
                 total > 0
             else {
-                return 0
+                return nil
             }
 
-            return (Double(total) - Double(available)) / Double(total) * 100
+            return min(100, max(0, (Double(total) - Double(available)) / Double(total) * 100))
         } catch {
-            return 0
+            return nil
         }
     }
 
     private func readCPUInfo() -> [CPUInfo] {
+        let host = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, host) }
         var cpuInfo: processor_info_array_t?
         var processorCount: natural_t = 0
         var infoCount: mach_msg_type_number_t = 0
 
         let result = host_processor_info(
-            mach_host_self(),
+            host,
             PROCESSOR_CPU_LOAD_INFO,
             &processorCount,
             &cpuInfo,
@@ -116,16 +116,16 @@ final class SystemStatsProvider: @unchecked Sendable {
 
         for index in 0..<Int(processorCount) {
             let offset = index * Int(CPU_STATE_MAX)
-            guard offset + Int(CPU_STATE_IDLE) < buffer.count else {
+            guard offset + Int(CPU_STATE_MAX) <= buffer.count else {
                 continue
             }
 
             cpus.append(
                 CPUInfo(
-                    user: UInt64(buffer[offset + Int(CPU_STATE_USER)]),
-                    system: UInt64(buffer[offset + Int(CPU_STATE_SYSTEM)]),
-                    idle: UInt64(buffer[offset + Int(CPU_STATE_IDLE)]),
-                    nice: UInt64(buffer[offset + Int(CPU_STATE_NICE)])
+                    user: UInt32(bitPattern: buffer[offset + Int(CPU_STATE_USER)]),
+                    system: UInt32(bitPattern: buffer[offset + Int(CPU_STATE_SYSTEM)]),
+                    idle: UInt32(bitPattern: buffer[offset + Int(CPU_STATE_IDLE)]),
+                    nice: UInt32(bitPattern: buffer[offset + Int(CPU_STATE_NICE)])
                 )
             )
         }
@@ -134,9 +134,9 @@ final class SystemStatsProvider: @unchecked Sendable {
     }
 }
 
-private struct CPUInfo {
-    let user: UInt64
-    let system: UInt64
-    let idle: UInt64
-    let nice: UInt64
+struct CPUInfo {
+    let user: UInt32
+    let system: UInt32
+    let idle: UInt32
+    let nice: UInt32
 }

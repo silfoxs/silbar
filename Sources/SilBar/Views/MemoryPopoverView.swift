@@ -18,7 +18,10 @@ struct MemoryPopoverView: View {
             Label("内存监控", systemImage: "memorychip")
                 .font(.headline)
             Spacer()
-            Text("\(Int(monitor.snapshot.memoryPercent.rounded()))%")
+            if let status = monitor.snapshot.memory.statusText {
+                Text(status).font(.caption).foregroundStyle(.secondary)
+            }
+            Text(StatusBarMetricPresentation.percent(monitor.snapshot.memoryPercent))
                 .font(.callout.weight(.medium))
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
@@ -34,9 +37,11 @@ struct MemoryPopoverView: View {
                 ProcessRow(
                     pid: $0.pid,
                     name: $0.name,
-                    primary: ByteFormatter.size($0.memoryBytes)
+                    primary: ByteFormatter.size($0.memoryBytes),
+                    identity: $0.identity
                 )
-            }
+            },
+            sampleStatus: monitor.snapshot.memoryProcesses.statusText
         )
     }
 }

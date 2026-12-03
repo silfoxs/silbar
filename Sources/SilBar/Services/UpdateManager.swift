@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import OSLog
 
 @MainActor
 final class UpdateManager: NSObject, ObservableObject {
@@ -45,26 +46,21 @@ final class UpdateManager: NSObject, ObservableObject {
         }
     }
 
-    private struct PreparedUpdate: Sendable {
-        let sourceAppURL: URL
-        let destinationAppURL: URL
-        let mountURL: URL
-        let diskImageURL: URL
-        let helperURL: URL
-    }
-
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var downloadProgress = 0.0
     @Published private(set) var statusMessage: String?
     @Published var pendingRelease: Release?
+    @Published private(set) var manualInstallURL: URL?
 
     let currentVersion: String
 
+    private let log = Logger(subsystem: "com.silfoxs.silbar", category: "update")
     private let repository = "silfoxs/silbar"
     private var downloadingRelease: Release?
-    private var downloadTask: URLSessionDownloadTask?
+    private(set) var downloadTask: URLSessionDownloadTask?
+    private let configuration: URLSessionConfiguration
     private lazy var downloadSession = URLSession(
-        configuration: Self.downloadConfiguration,
+        configuration: configuration,
         delegate: self,
         delegateQueue: nil
     )
@@ -76,10 +72,19 @@ final class UpdateManager: NSObject, ObservableObject {
         return configuration
     }()
 
-    override init() {
+    override convenience init() {
+        self.init(downloadConfiguration: Self.downloadConfiguration)
+    }
+
+    init(downloadConfiguration: URLSessionConfiguration) {
+        configuration = downloadConfiguration
         currentVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
             ?? "开发版本"
         super.init()
+        if CommandLine.arguments.dropFirst().first == UpdateInstaller.rollbackArgument {
+            phase = .failed
+            statusMessage = "更新未完成，已恢复到上一个版本"
+        }
     }
 
     var isBusy: Bool {
@@ -89,6 +94,7 @@ final class UpdateManager: NSObject, ObservableObject {
     func checkForUpdates() async {
         guard !isBusy else { return }
 
+        manualInstallURL = nil
         phase = .checking
         statusMessage = "正在检查更新…"
         pendingRelease = nil
@@ -145,6 +151,7 @@ final class UpdateManager: NSObject, ObservableObject {
 
         pendingRelease = nil
         downloadingRelease = release
+        manualInstallURL = nil
         downloadProgress = 0
         phase = .downloading
         statusMessage = "正在下载 SilBar \(release.version)…"
@@ -168,8 +175,12 @@ final class UpdateManager: NSObject, ObservableObject {
         downloadProgress = 0
     }
 
-    private func finishDownload(at diskImageURL: URL) {
-        guard phase == .downloading else {
+    func isCurrentDownload(_ taskID: Int) -> Bool {
+        phase == .downloading && downloadTask?.taskIdentifier == taskID
+    }
+
+    private func finishDownload(at diskImageURL: URL, taskID: Int) {
+        guard isCurrentDownload(taskID) else {
             try? FileManager.default.removeItem(at: diskImageURL)
             return
         }
@@ -191,38 +202,42 @@ final class UpdateManager: NSObject, ObservableObject {
 
         guard destinationAppURL.pathExtension == "app" else {
             try? FileManager.default.removeItem(at: diskImageURL)
+            manualInstallURL = release.downloadURL
             fail(UpdateError.notRunningFromAppBundle)
             return
         }
 
         Task {
             do {
-                let preparedUpdate = try await Task.detached(priority: .userInitiated) {
-                    try Self.prepareUpdate(
+                try await Task.detached(priority: .userInitiated) {
+                    let stagingDirectory = try Self.prepareUpdate(
                         diskImageURL: diskImageURL,
                         destinationAppURL: destinationAppURL,
                         expectedBundleIdentifier: expectedBundleIdentifier,
                         expectedVersion: release.version,
                         expectedSHA256: release.expectedSHA256
                     )
+                    do {
+                        try Self.launchInstaller(stagingDirectory)
+                    } catch {
+                        try? FileManager.default.removeItem(at: stagingDirectory)
+                        throw error
+                    }
                 }.value
 
-                do {
-                    try Self.launchInstaller(preparedUpdate)
-                } catch {
-                    Self.cleanUp(preparedUpdate)
-                    throw error
-                }
                 statusMessage = "即将重启并完成安装…"
                 NSApp.terminate(nil)
             } catch {
-                try? FileManager.default.removeItem(at: diskImageURL)
+                if case UpdateError.destinationNotWritable = error {
+                    manualInstallURL = release.downloadURL
+                }
                 fail(error)
             }
         }
     }
 
     private func fail(_ error: Error) {
+        log.error("Update failed in \(String(describing: self.phase), privacy: .public): \(error.localizedDescription, privacy: .public)")
         downloadTask = nil
         phase = .failed
         statusMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
@@ -235,7 +250,13 @@ final class UpdateManager: NSObject, ObservableObject {
         expectedBundleIdentifier: String,
         expectedVersion: String,
         expectedSHA256: String
-    ) throws -> PreparedUpdate {
+    ) throws -> URL {
+        defer { try? FileManager.default.removeItem(at: diskImageURL) }
+        let destinationDirectory = destinationAppURL.deletingLastPathComponent()
+        guard FileManager.default.isWritableFile(atPath: destinationDirectory.path) else {
+            throw UpdateError.destinationNotWritable
+        }
+
         let checksumOutput = try run(
             "/usr/bin/shasum",
             arguments: ["-a", "256", diskImageURL.path]
@@ -249,131 +270,85 @@ final class UpdateManager: NSObject, ObservableObject {
         }
 
         let mountURL = try mount(diskImageURL: diskImageURL)
+        defer { unmount(mountURL) }
+
+        let sourceAppURL = mountURL.appendingPathComponent("SilBar.app", isDirectory: true)
+        guard FileManager.default.fileExists(atPath: sourceAppURL.path) else {
+            throw UpdateError.missingAppInInstaller
+        }
+        try validateApp(sourceAppURL, expectedBundleIdentifier: expectedBundleIdentifier, expectedVersion: expectedVersion)
+
+        let stagingDirectory = destinationDirectory
+            .appendingPathComponent(UpdateInstaller.stagingPrefix + UUID().uuidString, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: stagingDirectory, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+        } catch let error as CocoaError where error.code == .fileWriteNoPermission || error.code == .fileWriteVolumeReadOnly {
+            throw UpdateError.destinationNotWritable
+        }
 
         do {
-            let sourceAppURL = mountURL.appendingPathComponent("SilBar.app", isDirectory: true)
-            guard FileManager.default.fileExists(atPath: sourceAppURL.path) else {
-                throw UpdateError.missingAppInInstaller
-            }
-
-            guard
-                let bundle = Bundle(url: sourceAppURL),
-                bundle.bundleIdentifier == expectedBundleIdentifier
-            else {
-                throw UpdateError.bundleIdentifierMismatch
-            }
-
-            let bundledVersion = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-            guard bundledVersion == expectedVersion else {
-                throw UpdateError.versionMismatch
-            }
-
-            try verifyCodeSignature(of: sourceAppURL)
-
-            let destinationDirectory = destinationAppURL.deletingLastPathComponent()
-            guard FileManager.default.isWritableFile(atPath: destinationDirectory.path) else {
-                throw UpdateError.destinationNotWritable
-            }
-
-            let helperDirectory = FileManager.default.temporaryDirectory
-                .appendingPathComponent("SilBarUpdater-\(UUID().uuidString)", isDirectory: true)
-            try FileManager.default.createDirectory(
-                at: helperDirectory,
-                withIntermediateDirectories: true
-            )
-            let helperURL = helperDirectory.appendingPathComponent("install-update.sh")
-            try installerScript.write(to: helperURL, atomically: true, encoding: .utf8)
-            try FileManager.default.setAttributes(
-                [.posixPermissions: 0o700],
-                ofItemAtPath: helperURL.path
-            )
-
-            return PreparedUpdate(
-                sourceAppURL: sourceAppURL,
-                destinationAppURL: destinationAppURL,
-                mountURL: mountURL,
-                diskImageURL: diskImageURL,
-                helperURL: helperURL
-            )
+            let stagedApp = stagingDirectory.appendingPathComponent(destinationAppURL.lastPathComponent, isDirectory: true)
+            _ = try run("/usr/bin/ditto", arguments: [sourceAppURL.path, stagedApp.path])
+            try validateApp(stagedApp, expectedBundleIdentifier: expectedBundleIdentifier, expectedVersion: expectedVersion)
+            return stagingDirectory
         } catch {
-            _ = try? run("/usr/bin/hdiutil", arguments: ["detach", mountURL.path, "-force"])
+            try? FileManager.default.removeItem(at: stagingDirectory)
             throw error
         }
     }
 
+    nonisolated private static func validateApp(
+        _ appURL: URL, expectedBundleIdentifier: String, expectedVersion: String
+    ) throws {
+        guard let bundle = Bundle(url: appURL), bundle.bundleIdentifier == expectedBundleIdentifier else {
+            throw UpdateError.bundleIdentifierMismatch
+        }
+        guard bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String == expectedVersion else {
+            throw UpdateError.versionMismatch
+        }
+        _ = try run("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", appURL.path])
+    }
+
     nonisolated private static func mount(diskImageURL: URL) throws -> URL {
-        let output = try run(
-            "/usr/bin/hdiutil",
-            arguments: ["attach", diskImageURL.path, "-nobrowse", "-readonly", "-plist"]
-        )
-        guard
-            let plist = try PropertyListSerialization.propertyList(from: output, format: nil) as? [String: Any],
-            let entities = plist["system-entities"] as? [[String: Any]],
-            let mountPoint = entities.compactMap({ $0["mount-point"] as? String }).first
-        else {
+        let mountURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SilBarMount-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: mountURL, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        do {
+            _ = try run("/usr/bin/hdiutil", arguments: ["attach", diskImageURL.path, "-nobrowse", "-readonly",
+                                                       "-mountpoint", mountURL.path])
+            return mountURL
+        } catch {
+            unmount(mountURL)
             throw UpdateError.cannotMountInstaller
         }
-        return URL(fileURLWithPath: mountPoint, isDirectory: true)
     }
 
-    nonisolated private static func verifyCodeSignature(of appURL: URL) throws {
-        _ = try run(
-            "/usr/bin/codesign",
-            arguments: ["--verify", "--deep", "--strict", appURL.path]
-        )
+    nonisolated private static func unmount(_ url: URL) {
+        _ = try? run("/usr/bin/hdiutil", arguments: ["detach", url.path, "-force"])
+        _ = rmdir(url.path)
     }
 
-    nonisolated private static func launchInstaller(_ update: PreparedUpdate) throws {
+    nonisolated private static func launchInstaller(_ stagingDirectory: URL) throws {
+        guard let executable = Bundle.main.executableURL else { throw UpdateError.notRunningFromAppBundle }
         let process = Process()
-        process.executableURL = update.helperURL
-        process.arguments = [
-            String(ProcessInfo.processInfo.processIdentifier),
-            update.sourceAppURL.path,
-            update.destinationAppURL.path,
-            update.mountURL.path,
-            update.diskImageURL.path,
-            update.helperURL.deletingLastPathComponent().path
-        ]
-        try process.run()
-    }
-
-    nonisolated private static func cleanUp(_ update: PreparedUpdate) {
-        _ = try? run(
-            "/usr/bin/hdiutil",
-            arguments: ["detach", update.mountURL.path, "-force"]
-        )
-        try? FileManager.default.removeItem(at: update.helperURL.deletingLastPathComponent())
-    }
-
-    @discardableResult
-    nonisolated private static func run(
-        _ executable: String,
-        arguments: [String],
-        timeout: TimeInterval = 30
-    ) throws -> Data {
-        let process = Process()
-        let outputPipe = Pipe()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-        process.standardOutput = outputPipe
+        process.executableURL = executable
+        process.arguments = [UpdateInstaller.installArgument, stagingDirectory.path,
+                             String(ProcessInfo.processInfo.processIdentifier)]
+        process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         try process.run()
+    }
 
-        let deadline = Date().addingTimeInterval(timeout)
-        while process.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.05)
-        }
-        if process.isRunning {
-            process.terminate()
-            process.waitUntilExit()
+    nonisolated private static func run(_ executable: String, arguments: [String]) throws -> Data {
+        do {
+            return try LocalCommand.run(executable, arguments: arguments, timeout: .seconds(30))
+        } catch LocalCommand.Failure.timedOut {
             throw UpdateError.commandTimedOut(executable)
-        }
-
-        let output = outputPipe.fileHandleForReading.readDataToEndOfFile()
-        guard process.terminationStatus == 0 else {
+        } catch {
             throw UpdateError.commandFailed(executable)
         }
-        return output
     }
 
     nonisolated static func version(from tagName: String) -> String {
@@ -423,57 +398,6 @@ final class UpdateManager: NSObject, ObservableObject {
         return namesAnArchitecture ? nil : diskImages[0]
     }
 
-    nonisolated private static let installerScript = """
-    #!/bin/sh
-    set -u
-
-    pid="$1"
-    source_app="$2"
-    destination_app="$3"
-    mount_point="$4"
-    disk_image="$5"
-    helper_directory="$6"
-    backup_app="${destination_app}.update-backup"
-    deadline=$(( $(date +%s) + 60 ))
-
-    while kill -0 "$pid" 2>/dev/null && [ "$(date +%s)" -lt "$deadline" ]; do
-      sleep 0.2
-    done
-
-    if kill -0 "$pid" 2>/dev/null; then
-      hdiutil detach "$mount_point" -force >/dev/null 2>&1 || true
-      rm -f "$disk_image"
-      open -n "$destination_app"
-      rm -rf "$helper_directory"
-      exit 1
-    fi
-
-    rm -rf "$backup_app"
-    if ! mv "$destination_app" "$backup_app"; then
-      hdiutil detach "$mount_point" -force >/dev/null 2>&1 || true
-      rm -f "$disk_image"
-      open -n "$destination_app"
-      rm -rf "$helper_directory"
-      exit 1
-    fi
-
-    if ditto "$source_app" "$destination_app"; then
-      rm -rf "$backup_app"
-      hdiutil detach "$mount_point" >/dev/null 2>&1 || hdiutil detach "$mount_point" -force >/dev/null 2>&1 || true
-      rm -f "$disk_image"
-      open -n "$destination_app"
-      rm -rf "$helper_directory"
-      exit 0
-    fi
-
-    rm -rf "$destination_app"
-    mv "$backup_app" "$destination_app" || true
-    hdiutil detach "$mount_point" -force >/dev/null 2>&1 || true
-    rm -f "$disk_image"
-    open -n "$destination_app"
-    rm -rf "$helper_directory"
-    exit 1
-    """
 }
 
 extension UpdateManager: URLSessionDownloadDelegate {
@@ -485,9 +409,10 @@ extension UpdateManager: URLSessionDownloadDelegate {
         totalBytesExpectedToWrite: Int64
     ) {
         guard totalBytesExpectedToWrite > 0 else { return }
+        let taskID = downloadTask.taskIdentifier
         let progress = min(max(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite), 0), 1)
         Task { @MainActor [weak self] in
-            guard let self, self.phase == .downloading else { return }
+            guard let self, self.isCurrentDownload(taskID) else { return }
             self.downloadProgress = progress
         }
     }
@@ -497,6 +422,7 @@ extension UpdateManager: URLSessionDownloadDelegate {
         downloadTask: URLSessionDownloadTask,
         didFinishDownloadingTo location: URL
     ) {
+        let taskID = downloadTask.taskIdentifier
         do {
             guard
                 let response = downloadTask.response as? HTTPURLResponse,
@@ -508,11 +434,15 @@ extension UpdateManager: URLSessionDownloadDelegate {
                 .appendingPathComponent("SilBar-Update-\(UUID().uuidString).dmg")
             try FileManager.default.moveItem(at: location, to: destination)
             Task { @MainActor [weak self] in
-                self?.finishDownload(at: destination)
+                guard let self else {
+                    try? FileManager.default.removeItem(at: destination)
+                    return
+                }
+                self.finishDownload(at: destination, taskID: taskID)
             }
         } catch {
             Task { @MainActor [weak self] in
-                guard let self, self.phase == .downloading else { return }
+                guard let self, self.isCurrentDownload(taskID) else { return }
                 self.fail(error)
             }
         }
@@ -524,8 +454,9 @@ extension UpdateManager: URLSessionDownloadDelegate {
         didCompleteWithError error: Error?
     ) {
         guard let error else { return }
+        let taskID = task.taskIdentifier
         Task { @MainActor [weak self] in
-            guard let self, self.phase == .downloading else { return }
+            guard let self, self.isCurrentDownload(taskID) else { return }
             self.fail(error)
         }
     }

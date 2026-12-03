@@ -3,11 +3,11 @@ import SwiftUI
 
 struct DashboardView: View {
     let monitor: SystemMonitor
-    @Environment(\.panelMaxHeight) private var panelMaxHeight
     @Environment(\.reportPanelContentHeight) private var reportPanelContentHeight
+    @Environment(\.dismissPanel) private var dismissPanel
     @State private var page: DashboardPage = .metrics
     @StateObject private var updateManager = UpdateManager()
-    @State private var scrollContentHeight: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         GlassEffectContainer(spacing: 14) {
@@ -22,7 +22,6 @@ struct DashboardView: View {
                         .onGeometryChange(for: CGFloat.self) { proxy in
                             proxy.size.height
                         } action: { newHeight in
-                            scrollContentHeight = newHeight
                             if newHeight > 0 {
                                 reportPanelContentHeight(newHeight)
                             }
@@ -53,11 +52,10 @@ struct DashboardView: View {
                     .padding(.horizontal, 14)
                     .padding(.top, 14)
             }
-            .frame(
-                height: scrollContentHeight > 0 ? min(max(scrollContentHeight, 120), panelMaxHeight) : nil,
-                alignment: .top
-            )
-            .frame(maxHeight: panelMaxHeight, alignment: .top)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        }
+        .onChange(of: page) { _, page in
+            monitor.setDashboardShowsMetrics(page == .metrics)
         }
     }
 
@@ -73,11 +71,12 @@ struct DashboardView: View {
             }
             .buttonStyle(PanelIconButtonStyle(tint: .red))
             .help("退出")
+            .accessibilityLabel("退出 SilBar")
 
             Spacer()
 
             Button {
-                withAnimation(Self.pageAnimation) {
+                withAnimation(reduceMotion ? nil : Self.pageAnimation) {
                     page = page == .settings ? .metrics : .settings
                 }
             } label: {
@@ -86,6 +85,18 @@ struct DashboardView: View {
             }
             .buttonStyle(PanelIconButtonStyle(tint: .primary))
             .help(page == .settings ? "返回" : "设置")
+            .accessibilityLabel(page == .settings ? "返回仪表盘" : "设置")
+
+            Button {
+                dismissPanel()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 13, weight: .semibold))
+            }
+            .buttonStyle(PanelIconButtonStyle(tint: .primary))
+            .help("关闭面板")
+            .accessibilityLabel("关闭面板")
+            .keyboardShortcut(.cancelAction)
         }
     }
 
@@ -127,6 +138,7 @@ private struct MetricsPage: View {
                         pid: $0.pid,
                         name: $0.name,
                         primary: ByteFormatter.speed($0.totalBytesPerSecond),
+                        identity: $0.identity,
                         detailItems: [
                             ProcessRowDetail(
                                 systemImage: "arrow.down",
@@ -138,7 +150,8 @@ private struct MetricsPage: View {
                             )
                         ]
                     )
-                }
+                },
+                sampleStatus: monitor.snapshot.networkProcesses.statusText
             )
             ProcessListCard(
                 title: "内存占用",
@@ -147,9 +160,11 @@ private struct MetricsPage: View {
                     ProcessRow(
                         pid: $0.pid,
                         name: $0.name,
-                        primary: ByteFormatter.size($0.memoryBytes)
+                        primary: ByteFormatter.size($0.memoryBytes),
+                        identity: $0.identity
                     )
-                }
+                },
+                sampleStatus: monitor.snapshot.memoryProcesses.statusText
             )
         }
         .transaction { transaction in
@@ -162,32 +177,34 @@ private struct MetricsPage: View {
             MetricCircle(
                 title: "网速",
                 value: ByteFormatter.speed(monitor.snapshot.downloadBytesPerSecond),
+                status: monitor.snapshot.network.statusText,
                 percent: nil,
                 tint: .cyan
             )
-            if let temp = monitor.snapshot.cpuTemperatureCelsius {
-                MetricCircle(
-                    title: "TEMP",
-                    value: "\(Int(temp))°",
-                    percent: nil,
-                    tint: .red
-                )
-            }
+            MetricCircle(
+                title: "TEMP",
+                value: monitor.snapshot.cpuTemperatureCelsius.map { "\(Int($0.rounded()))°" } ?? "-%",
+                percent: nil,
+                tint: .red
+            )
             MetricCircle(
                 title: "CPU",
-                value: "\(Int(monitor.snapshot.cpuPercent.rounded()))%",
+                value: StatusBarMetricPresentation.percent(monitor.snapshot.cpuPercent),
+                status: monitor.snapshot.cpu.statusText,
                 percent: monitor.snapshot.cpuPercent,
                 tint: .orange
             )
             MetricCircle(
                 title: "内存",
-                value: "\(Int(monitor.snapshot.memoryPercent.rounded()))%",
+                value: StatusBarMetricPresentation.percent(monitor.snapshot.memoryPercent),
+                status: monitor.snapshot.memory.statusText,
                 percent: monitor.snapshot.memoryPercent,
                 tint: .green
             )
             MetricCircle(
                 title: "存储",
-                value: "\(Int(monitor.snapshot.storagePercent.rounded()))%",
+                value: StatusBarMetricPresentation.percent(monitor.snapshot.storagePercent),
+                status: monitor.snapshot.storage.statusText,
                 percent: monitor.snapshot.storagePercent,
                 tint: .purple
             )
@@ -197,6 +214,7 @@ private struct MetricsPage: View {
 
 private struct SettingsView: View {
     @ObservedObject var updateManager: UpdateManager
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(StatusBarPreferences.showNetworkTransfer) private var showNetworkTransfer = true
     @AppStorage(StatusBarPreferences.showCPUUsage) private var showCPUUsage = true
     @AppStorage(StatusBarPreferences.showCPUTemperature) private var showCPUTemperature = false
@@ -215,18 +233,13 @@ private struct SettingsView: View {
                 Label("状态栏", systemImage: "menubar.rectangle")
                     .font(.headline)
 
-                VStack(spacing: 8) {
+                VStack(spacing: Self.rowSpacing) {
                     ForEach(metricOrder) { kind in
-                        SettingsMetricRow(
-                            kind: kind,
-                            isOn: binding(for: kind)
-                        )
-                        .contentShape(Rectangle())
-                        .opacity(draggedKind == kind ? 0.76 : 1)
-                        .offset(y: offset(for: kind))
-                        .zIndex(draggedKind == kind ? 1 : 0)
-                        .animation(.snappy(duration: 0.16), value: dragTargetIndex)
-                        .simultaneousGesture(reorderGesture(for: kind))
+                        metricRow(for: kind)
+                            .offset(y: offset(for: kind))
+                            .zIndex(draggedKind == kind ? 1 : 0)
+                            .animation(reduceMotion || draggedKind == kind ? nil : .snappy(duration: 0.16),
+                                       value: dragTargetIndex)
                     }
 
                     SettingsToggleRow(
@@ -236,9 +249,7 @@ private struct SettingsView: View {
                     )
                 }
             }
-            .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .hoverableLightBackground()
 
             updateSection
         }
@@ -248,7 +259,7 @@ private struct SettingsView: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.96)))
             }
         }
-        .animation(.easeOut(duration: 0.14), value: updateManager.pendingRelease?.id)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: updateManager.pendingRelease?.id)
     }
 
     private func updateConfirmation(for release: UpdateManager.Release) -> some View {
@@ -315,16 +326,14 @@ private struct SettingsView: View {
                         Text("检查更新")
                     }
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(PanelActionButtonStyle())
                 .disabled(updateManager.isBusy)
 
                 if updateManager.phase == .downloading {
                     Button("取消") {
                         updateManager.cancelDownload()
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(PanelActionButtonStyle())
                 }
             }
 
@@ -342,6 +351,10 @@ private struct SettingsView: View {
                 Text(statusMessage)
                     .font(.caption)
                     .foregroundStyle(updateManager.phase == .failed ? .red : .secondary)
+                if let url = updateManager.manualInstallURL {
+                    Link("下载 DMG 手动安装", destination: url)
+                        .font(.caption)
+                }
             }
         }
         .padding(12)
@@ -364,8 +377,86 @@ private struct SettingsView: View {
         }
     }
 
+    private func metricRow(for kind: StatusBarMetricKind) -> some View {
+        let isDragging = draggedKind == kind
+
+        return HStack(spacing: 10) {
+            reorderHandle(for: kind)
+
+            Label(kind.title, systemImage: kind.systemImage)
+                .font(.callout.weight(.medium))
+
+            Spacer(minLength: 12)
+
+            Toggle(kind.title, isOn: binding(for: kind))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .frame(width: 54, alignment: .trailing)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: Self.rowHeight)
+        .frame(maxWidth: .infinity)
+        .background {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(.primary.opacity(isDragging ? 0.16 : 0.05))
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .gesture(reorderGesture(for: kind))
+        .help("拖动调整顺序")
+    }
+
+    private func reorderHandle(for kind: StatusBarMetricKind) -> some View {
+        let position = metricOrder.firstIndex(of: kind).map { $0 + 1 } ?? 1
+
+        return VStack(spacing: 3) {
+            ForEach(0..<3) { _ in
+                HStack(spacing: 3) {
+                    ForEach(0..<2) { _ in
+                        Circle()
+                            .fill(Color(nsColor: .labelColor))
+                            .frame(width: 3, height: 3)
+                    }
+                }
+            }
+        }
+        .frame(width: 24, height: 28)
+        .contentShape(Rectangle())
+        .focusable()
+        .focusEffectDisabled()
+        .onKeyPress(.upArrow) {
+            move(kind, by: -1)
+            return .handled
+        }
+        .onKeyPress(.downArrow) {
+            move(kind, by: 1)
+            return .handled
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("调整\(kind.title)顺序")
+        .accessibilityHint("第 \(position) 项，共 \(metricOrder.count) 项")
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment: move(kind, by: 1)
+            case .decrement: move(kind, by: -1)
+            @unknown default: break
+            }
+        }
+    }
+
+    private func move(_ kind: StatusBarMetricKind, by offset: Int) {
+        guard draggedKind == nil, let index = metricOrder.firstIndex(of: kind) else { return }
+        move(from: index, to: index + offset)
+    }
+
+    private func move(from source: Int, to destination: Int) {
+        guard source != destination, metricOrder.indices.contains(destination) else { return }
+        let kind = metricOrder.remove(at: source)
+        metricOrder.insert(kind, at: destination)
+        StatusBarPreferences.setMetricOrder(metricOrder)
+    }
+
     private func reorderGesture(for kind: StatusBarMetricKind) -> some Gesture {
-        DragGesture(minimumDistance: 8)
+        DragGesture(minimumDistance: 5, coordinateSpace: .global)
             .onChanged { value in
                 if draggedKind == nil {
                     draggedKind = kind
@@ -402,15 +493,7 @@ private struct SettingsView: View {
                     return
                 }
 
-                let targetIndex = targetIndex(startIndex: startIndex, translation: value.translation.height)
-
-                if targetIndex != currentIndex {
-                    metricOrder.move(
-                        fromOffsets: IndexSet(integer: currentIndex),
-                        toOffset: targetIndex > currentIndex ? targetIndex + 1 : targetIndex
-                    )
-                }
-                StatusBarPreferences.setMetricOrder(metricOrder)
+                move(from: currentIndex, to: targetIndex(startIndex: startIndex, translation: value.translation.height))
             }
     }
 
@@ -444,31 +527,9 @@ private struct SettingsView: View {
         return min(max(startIndex + offset, 0), metricOrder.count - 1)
     }
 
-    private static let rowStride: CGFloat = 46
-
-}
-
-private struct SettingsMetricRow: View {
-    let kind: StatusBarMetricKind
-    @Binding var isOn: Bool
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Label(kind.title, systemImage: kind.systemImage)
-                .font(.callout.weight(.medium))
-
-            Spacer(minLength: 12)
-
-            Toggle("", isOn: $isOn)
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .frame(width: 54, alignment: .trailing)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity)
-        .lightBackground(cornerRadius: 14)
-    }
+    private static let rowHeight: CGFloat = 38
+    private static let rowSpacing: CGFloat = 8
+    private static var rowStride: CGFloat { rowHeight + rowSpacing }
 }
 
 private struct SettingsToggleRow: View {
@@ -483,7 +544,7 @@ private struct SettingsToggleRow: View {
 
             Spacer(minLength: 12)
 
-            Toggle("", isOn: $isOn)
+            Toggle(title, isOn: $isOn)
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .frame(width: 54, alignment: .trailing)
@@ -511,6 +572,7 @@ private struct PanelIconButtonStyle: ButtonStyle {
 private struct MetricCircle: View {
     let title: String
     let value: String
+    var status: String? = nil
     let percent: Double?
     let tint: Color
 
@@ -540,7 +602,16 @@ private struct MetricCircle: View {
             }
             .padding(8)
         }
+        .opacity(status == nil ? 1 : 0.65)
         .frame(width: 72, height: 72)
         .frame(maxWidth: .infinity)
+        .help(accessibilityValue)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityValue(accessibilityValue)
+    }
+
+    private var accessibilityValue: String {
+        status.map { "\(value)，\($0)" } ?? value
     }
 }

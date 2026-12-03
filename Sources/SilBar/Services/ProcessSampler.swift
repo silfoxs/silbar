@@ -1,378 +1,178 @@
 import Darwin
 import Foundation
+import OSLog
 
-final class ProcessSampler: @unchecked Sendable {
-    private var previousNetworkCounters: [String: NetworkProcessCounter] = [:]
-    private var previousCPUCounters: [pid_t: CPUProcessCounter] = [:]
+struct ProcessUsageSample: Sendable {
+    var cpu: [ProcessCPUUsage]?
+    var memory: [ProcessMemoryUsage]?
+    var cpuWarmingUp: Bool
+}
 
-    func topCPUApps(limit: Int = 10) -> [ProcessCPUUsage] {
-        let byteCount = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
-        guard byteCount > 0 else {
-            return []
+actor ProcessSampler {
+    private var previous: (time: ContinuousClock.Instant, counters: [pid_t: ProcessCounter])?
+    private var generation: UUID?
+
+    func sample(generation: UUID) -> ProcessUsageSample {
+        if self.generation != generation {
+            self.generation = generation
+            previous = nil
         }
+        let now = ContinuousClock.now
+        var current: [pid_t: ProcessCounter] = [:]
+        var cpu: [(pid_t, Double)] = []
+        var memory: [String: ProcessMemoryUsage] = [:]
+        var representativeSize: [String: UInt64] = [:]
+        let interval = previous.map { seconds($0.time.duration(to: now)) }
 
-        let pidCapacity = Int(byteCount) / MemoryLayout<pid_t>.stride
-        var pids = [pid_t](repeating: 0, count: pidCapacity)
-        let usedBytes = pids.withUnsafeMutableBytes { buffer in
-            proc_listpids(UInt32(PROC_ALL_PIDS), 0, buffer.baseAddress, Int32(buffer.count))
-        }
-        let usedCount = min(pids.count, max(0, Int(usedBytes) / MemoryLayout<pid_t>.stride))
-        let now = Date()
+        for pid in Self.listPIDs() where pid > 0 {
+            var info = proc_taskallinfo()
+            let size = Int32(MemoryLayout<proc_taskallinfo>.size)
+            guard proc_pidinfo(pid, PROC_PIDTASKALLINFO, 0, &info, size) == size else { continue }
 
-        var currentCounters: [pid_t: CPUProcessCounter] = [:]
-        var results: [ProcessCPUUsage] = []
-
-        for pid in pids.prefix(usedCount) {
-            guard pid > 0 else { continue }
-
-            var taskInfo = proc_taskinfo()
-            let result = withUnsafeMutablePointer(to: &taskInfo) { pointer in
-                pointer.withMemoryRebound(to: UInt8.self, capacity: MemoryLayout<proc_taskinfo>.size) { reboundPointer in
-                    proc_pidinfo(
-                        pid,
-                        Int32(PROC_PIDTASKINFO),
-                        0,
-                        reboundPointer,
-                        Int32(MemoryLayout<proc_taskinfo>.size)
-                    )
-                }
+            let counter = ProcessCounter(startSeconds: info.pbsd.pbi_start_tvsec,
+                                         startMicroseconds: info.pbsd.pbi_start_tvusec,
+                                         cpuTime: info.ptinfo.pti_total_user + info.ptinfo.pti_total_system)
+            current[pid] = counter
+            if let old = previous?.counters[pid], let interval, interval >= 0.1,
+               counter.startSeconds == old.startSeconds, counter.startMicroseconds == old.startMicroseconds,
+               counter.cpuTime >= old.cpuTime {
+                let percent = Double(counter.cpuTime - old.cpuTime) / (interval * 1e9) * 100
+                if percent > 0.1 { cpu.append((pid, percent)) }
             }
 
-            guard result == Int32(MemoryLayout<proc_taskinfo>.size) else { continue }
-
-            let totalTime = taskInfo.pti_total_user + taskInfo.pti_total_system
-            currentCounters[pid] = CPUProcessCounter(
-                pid: pid,
-                totalNanoseconds: totalTime,
-                timestamp: now
-            )
-
-            if let previous = previousCPUCounters[pid] {
-                let interval = max(now.timeIntervalSince(previous.timestamp), 0.1)
-                let delta = totalTime >= previous.totalNanoseconds ? totalTime - previous.totalNanoseconds : 0
-                let percent = Double(delta) / (interval * 1_000_000_000) * 100
-
-                if percent > 0.1 {
-                    results.append(ProcessCPUUsage(
-                        pid: pid,
-                        name: processName(pid: pid),
-                        cpuPercent: percent
-                    ))
-                }
-            }
+            let bytes = info.ptinfo.pti_resident_size
+            guard bytes > 0 else { continue }
+            let identity = processIdentity(pid: pid)
+            let representative = bytes > representativeSize[identity.key, default: 0] ? pid : memory[identity.key]?.pid
+            memory[identity.key] = ProcessMemoryUsage(pid: representative, name: identity.name,
+                                                     memoryBytes: (memory[identity.key]?.memoryBytes ?? 0) + bytes,
+                                                     identity: identity.key)
+            representativeSize[identity.key] = max(bytes, representativeSize[identity.key, default: 0])
         }
 
-        previousCPUCounters = currentCounters
+        let cpuWarmingUp = previous == nil && !current.isEmpty
+        let cpuRows: [ProcessCPUUsage]? = previous == nil || current.isEmpty ? nil : cpu.sorted { $0.1 > $1.1 }.prefix(10).map {
+            ProcessCPUUsage(pid: $0.0, name: processIdentity(pid: $0.0).name, cpuPercent: $0.1)
+        }
+        if !current.isEmpty { previous = (now, current) }
 
-        return Array(results.sorted { $0.cpuPercent > $1.cpuPercent }.prefix(limit))
+        let memoryRows = Array(memory.values.sorted { $0.memoryBytes > $1.memoryBytes }.prefix(15))
+        return ProcessUsageSample(cpu: cpuRows, memory: memoryRows.isEmpty ? Self.memoryFromPS() : memoryRows,
+                                  cpuWarmingUp: cpuWarmingUp)
     }
 
-    func topNetworkApps(limit: Int = 10) -> [ProcessNetworkUsage] {
-        let output = run("/usr/bin/nettop", arguments: ["-P", "-L", "1", "-x", "-n"])
-        let now = Date()
-        let counters = Dictionary(
-            grouping: output
-                .split(whereSeparator: \.isNewline)
-                .compactMap(parseNettopLine),
-            by: \.name
-        )
-        .mapValues { rows in
-            rows.reduce(NetworkProcessCounter(pid: rows[0].pid, name: rows[0].name, downloadBytes: 0, uploadBytes: 0, timestamp: now)) { partial, row in
-                NetworkProcessCounter(
-                    pid: partial.pid ?? row.pid,
-                    name: partial.name,
-                    downloadBytes: partial.downloadBytes + row.downloadBytes,
-                    uploadBytes: partial.uploadBytes + row.uploadBytes,
-                    timestamp: now
-                )
-            }
+    private static func listPIDs() -> [pid_t] {
+        let size = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
+        guard size > 0 else { return [] }
+        var pids = [pid_t](repeating: 0, count: Int(size) / MemoryLayout<pid_t>.stride + 32)
+        let used = pids.withUnsafeMutableBytes {
+            proc_listpids(UInt32(PROC_ALL_PIDS), 0, $0.baseAddress, Int32($0.count))
         }
-
-        defer {
-            previousNetworkCounters = counters
-        }
-
-        let processRows = counters.compactMap { name, current -> ProcessNetworkUsage? in
-            guard let previous = previousNetworkCounters[name] else {
-                return nil
-            }
-
-            let interval = max(current.timestamp.timeIntervalSince(previous.timestamp), 0.1)
-            let downloadDelta = current.downloadBytes >= previous.downloadBytes ? current.downloadBytes - previous.downloadBytes : 0
-            let uploadDelta = current.uploadBytes >= previous.uploadBytes ? current.uploadBytes - previous.uploadBytes : 0
-            let appName = current.pid.map {
-                appDisplayName(pid: $0, fallback: name)
-            } ?? displayName(from: name)
-            let usage = ProcessNetworkUsage(
-                pid: current.pid,
-                name: appName,
-                uploadBytesPerSecond: UInt64(Double(uploadDelta) / interval),
-                downloadBytesPerSecond: UInt64(Double(downloadDelta) / interval)
-            )
-
-            return usage.totalBytesPerSecond > 0 ? usage : nil
-        }
-
-        let rows = Dictionary(grouping: processRows, by: \.name)
-            .map { name, processes in
-                ProcessNetworkUsage(
-                    pid: processes.first?.pid,
-                    name: name,
-                    uploadBytesPerSecond: processes.reduce(0) { $0 + $1.uploadBytesPerSecond },
-                    downloadBytesPerSecond: processes.reduce(0) { $0 + $1.downloadBytesPerSecond }
-                )
-            }
-            .sorted { $0.totalBytesPerSecond > $1.totalBytesPerSecond }
-
-        return Array(rows.prefix(limit))
+        return Array(pids.prefix(max(0, Int(used)) / MemoryLayout<pid_t>.stride))
     }
 
-    func topMemoryApps(limit: Int = 15) -> [ProcessMemoryUsage] {
-        let nativeRows = topMemoryAppsFromLibproc(limit: limit)
-        if !nativeRows.isEmpty {
-            return nativeRows
-        }
-
-        return topMemoryAppsFromPS(limit: limit)
-    }
-
-    private func topMemoryAppsFromLibproc(limit: Int) -> [ProcessMemoryUsage] {
-        let byteCount = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
-        guard byteCount > 0 else {
-            return []
-        }
-
-        let pidCapacity = Int(byteCount) / MemoryLayout<pid_t>.stride
-        var pids = [pid_t](repeating: 0, count: pidCapacity)
-        let usedBytes = pids.withUnsafeMutableBytes { buffer in
-            proc_listpids(UInt32(PROC_ALL_PIDS), 0, buffer.baseAddress, Int32(buffer.count))
-        }
-        let usedCount = min(pids.count, max(0, Int(usedBytes) / MemoryLayout<pid_t>.stride))
-
-        var aggregates: [String: MemoryAppAggregate] = [:]
-
-        for pid in pids.prefix(usedCount) {
-            guard pid > 0 else {
-                continue
-            }
-
-            var taskInfo = proc_taskinfo()
-            let result = withUnsafeMutablePointer(to: &taskInfo) { pointer in
-                pointer.withMemoryRebound(to: UInt8.self, capacity: MemoryLayout<proc_taskinfo>.size) { reboundPointer in
-                    proc_pidinfo(
-                        pid,
-                        Int32(PROC_PIDTASKINFO),
-                        0,
-                        reboundPointer,
-                        Int32(MemoryLayout<proc_taskinfo>.size)
-                    )
-                }
-            }
-
-            guard result == Int32(MemoryLayout<proc_taskinfo>.size), taskInfo.pti_resident_size > 0 else {
-                continue
-            }
-
-            let memoryBytes = UInt64(taskInfo.pti_resident_size)
-            let name = appDisplayName(pid: pid, fallback: processName(pid: pid))
-            var aggregate = aggregates[name] ?? MemoryAppAggregate(pid: pid, name: name, memoryBytes: 0)
-            aggregate.memoryBytes += memoryBytes
-            if memoryBytes > aggregate.representativeMemoryBytes {
-                aggregate.pid = pid
-                aggregate.representativeMemoryBytes = memoryBytes
-            }
-            aggregates[name] = aggregate
-        }
-
-        let rows = aggregates.values
-            .map {
-                ProcessMemoryUsage(
-                    pid: $0.pid,
-                    name: $0.name,
-                    memoryBytes: $0.memoryBytes
-                )
-            }
-            .sorted { $0.memoryBytes > $1.memoryBytes }
-
-        return Array(rows.prefix(limit))
-    }
-
-    private func topMemoryAppsFromPS(limit: Int) -> [ProcessMemoryUsage] {
-        let output = run("/bin/ps", arguments: ["-axo", "rss=,command="])
-        let rows = output
-            .split(whereSeparator: \.isNewline)
-            .compactMap(parseMemoryLine)
-            .sorted { $0.memoryBytes > $1.memoryBytes }
-
-        return Array(rows.prefix(limit))
-    }
-
-    private func processName(pid: pid_t) -> String {
-        var buffer = [CChar](repeating: 0, count: 1024)
-        let length = buffer.withUnsafeMutableBufferPointer { pointer in
-            proc_name(pid, pointer.baseAddress, UInt32(pointer.count))
-        }
-
-        guard length > 0 else {
-            return "\(pid)"
-        }
-
-        return String(decoding: buffer.prefix(Int(length)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
-    }
-
-    private func appDisplayName(pid: pid_t, fallback: String) -> String {
-        if let appName = appBundleName(pid: pid) {
-            return displayName(from: appName)
-        }
-
-        return displayName(from: fallback)
-    }
-
-    private func appBundleName(pid: pid_t) -> String? {
-        guard let path = executablePath(pid: pid) else {
+    private static func memoryFromPS() -> [ProcessMemoryUsage]? {
+        guard let data = try? LocalCommand.run("/bin/ps", arguments: ["-axo", "pid=,rss=,comm="], timeout: .seconds(2)) else {
             return nil
         }
-
-        return URL(fileURLWithPath: path).pathComponents
-            .first { $0.hasSuffix(".app") }?
-            .replacingOccurrences(of: ".app", with: "")
-    }
-
-    private func executablePath(pid: pid_t) -> String? {
-        var buffer = [CChar](repeating: 0, count: 4096)
-        let length = buffer.withUnsafeMutableBufferPointer { pointer in
-            proc_pidpath(pid, pointer.baseAddress, UInt32(pointer.count))
+        let rows = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).compactMap { line -> ProcessMemoryUsage? in
+            let fields = line.split(maxSplits: 2, whereSeparator: \.isWhitespace)
+            guard fields.count == 3, let pid = pid_t(fields[0]), let rss = UInt64(fields[1]) else { return nil }
+            return ProcessMemoryUsage(pid: pid, name: URL(fileURLWithPath: String(fields[2])).lastPathComponent,
+                                      memoryBytes: rss * 1_024)
         }
-
-        guard length > 0 else {
-            return nil
-        }
-
-        let bytes = buffer.prefix(Int(length))
-            .prefix { $0 != 0 }
-            .map { UInt8(bitPattern: $0) }
-        return String(decoding: bytes, as: UTF8.self)
+        return rows.isEmpty ? nil : Array(rows.sorted { $0.memoryBytes > $1.memoryBytes }.prefix(15))
     }
+}
 
-    private func parseNettopLine(_ line: Substring) -> NetworkProcessCounter? {
-        let columns = line.split(separator: ",", omittingEmptySubsequences: false)
-            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-        guard
-            columns.count >= 6,
-            columns[0] != "time",
-            !columns[1].isEmpty,
-            let download = UInt64(columns[4]),
-            let upload = UInt64(columns[5])
-        else {
-            return nil
+actor ProcessNetworkSampler {
+    private static let log = Logger(subsystem: "com.silfoxs.silbar", category: "process-network")
+    private var previous: (time: ContinuousClock.Instant, counters: [String: InterfaceBytes])?
+    private var generation: UUID?
+
+    func sample(generation: UUID) -> (rows: [ProcessNetworkUsage]?, warmingUp: Bool) {
+        if self.generation != generation {
+            self.generation = generation
+            previous = nil
         }
-
-        return NetworkProcessCounter(
-            pid: processIdentifier(from: columns[1]),
-            name: columns[1],
-            downloadBytes: download,
-            uploadBytes: upload,
-            timestamp: .now
-        )
-    }
-
-    private func parseMemoryLine(_ line: Substring) -> ProcessMemoryUsage? {
-        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let separator = trimmed.firstIndex(where: { $0 == " " || $0 == "\t" }) else {
-            return nil
-        }
-
-        let rssText = String(trimmed[..<separator]).trimmingCharacters(in: .whitespacesAndNewlines)
-        let command = String(trimmed[separator...]).trimmingCharacters(in: .whitespacesAndNewlines)
-
-        guard let rssKB = UInt64(rssText), !command.isEmpty else {
-            return nil
-        }
-
-        return ProcessMemoryUsage(
-            pid: nil,
-            name: displayName(from: command),
-            memoryBytes: rssKB * 1024
-        )
-    }
-
-    private func displayName(from rawValue: String) -> String {
-        let command = rawValue.removingProcessIdentifier
-        let url = URL(fileURLWithPath: command)
-        let name = url.lastPathComponent.isEmpty ? command : url.lastPathComponent
-
-        return name.count > 28 ? String(name.prefix(25)) + "..." : name
-    }
-
-    private func run(
-        _ launchPath: String,
-        arguments: [String],
-        timeout: TimeInterval = 2
-    ) -> String {
-        let process = Process()
-        let pipe = Pipe()
-
-        process.executableURL = URL(fileURLWithPath: launchPath)
-        process.arguments = arguments
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-
+        let data: Data
         do {
-            try process.run()
-            let deadline = Date().addingTimeInterval(timeout)
-            while process.isRunning && Date() < deadline {
-                Thread.sleep(forTimeInterval: 0.05)
-            }
-            if process.isRunning {
-                process.terminate()
-                process.waitUntilExit()
-                return ""
-            }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            return String(data: data, encoding: .utf8) ?? ""
+            data = try LocalCommand.run("/usr/bin/nettop", arguments: ["-P", "-L", "1", "-x", "-n"], timeout: .seconds(2))
         } catch {
-            return ""
+            Self.log.error("nettop failed: \(String(describing: error), privacy: .public)")
+            return (nil, false)
         }
-    }
-}
-
-private struct NetworkProcessCounter {
-    let pid: Int32?
-    let name: String
-    let downloadBytes: UInt64
-    let uploadBytes: UInt64
-    let timestamp: Date
-}
-
-private struct CPUProcessCounter {
-    let pid: pid_t
-    let totalNanoseconds: UInt64
-    let timestamp: Date
-}
-
-private struct MemoryAppAggregate {
-    var pid: pid_t
-    let name: String
-    var memoryBytes: UInt64
-    var representativeMemoryBytes: UInt64 = 0
-}
-
-private func processIdentifier(from rawValue: String) -> Int32? {
-    guard let dot = rawValue.lastIndex(of: ".") else {
-        return nil
-    }
-
-    let suffix = rawValue[rawValue.index(after: dot)...]
-    return suffix.allSatisfy(\.isNumber) ? Int32(suffix) : nil
-}
-
-private extension String {
-    var removingProcessIdentifier: String {
-        guard let dot = lastIndex(of: ".") else {
-            return self
+        let now = ContinuousClock.now
+        var current: [String: InterfaceBytes] = [:]
+        let lines = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline)
+        for line in lines {
+            let columns = line.split(separator: ",", omittingEmptySubsequences: false)
+            guard columns.count >= 6,
+                  let received = UInt64(columns[4].trimmingCharacters(in: .whitespaces)),
+                  let sent = UInt64(columns[5].trimmingCharacters(in: .whitespaces)) else { continue }
+            let name = columns[1].trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty else { continue }
+            current[name, default: .init()].upload += sent
+            current[name, default: .init()].download += received
         }
+        guard !current.isEmpty else { return (nil, false) }
+        defer { previous = (now, current) }
+        guard let previous else { return (nil, true) }
+        let interval = seconds(previous.time.duration(to: now))
+        guard interval >= 0.1 else { return (nil, false) }
 
-        let suffix = self[index(after: dot)...]
-        return suffix.allSatisfy(\.isNumber) ? String(self[..<dot]) : self
+        var grouped: [String: ProcessNetworkUsage] = [:]
+        for (name, bytes) in current {
+            guard let old = previous.counters[name], bytes.upload >= old.upload, bytes.download >= old.download
+            else { continue }
+            let upload = UInt64(Double(bytes.upload - old.upload) / interval)
+            let download = UInt64(Double(bytes.download - old.download) / interval)
+            guard upload > 0 || download > 0 else { continue }
+
+            let split = name.lastIndex(of: ".")
+            let pid = split.flatMap { pid_t(name[name.index(after: $0)...]) }
+            let fallback = pid == nil ? name : split.map { String(name[..<$0]) } ?? name
+            let identity = processIdentity(pid: pid, fallback: fallback)
+            let existing = grouped[identity.key]
+            grouped[identity.key] = ProcessNetworkUsage(
+                pid: existing?.pid ?? pid, name: identity.name,
+                uploadBytesPerSecond: upload + (existing?.uploadBytesPerSecond ?? 0),
+                downloadBytesPerSecond: download + (existing?.downloadBytesPerSecond ?? 0),
+                identity: identity.key
+            )
+        }
+        return (Array(grouped.values.sorted { $0.totalBytesPerSecond > $1.totalBytesPerSecond }.prefix(10)), false)
     }
+}
+
+private struct ProcessCounter {
+    let startSeconds: UInt64
+    let startMicroseconds: UInt64
+    let cpuTime: UInt64
+}
+
+private func seconds(_ duration: Duration) -> Double {
+    Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
+}
+
+private func processIdentity(pid: pid_t?, fallback: String? = nil) -> (key: String, name: String) {
+    guard let pid else { return (fallback ?? "", fallback ?? "") }
+    var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+    let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+    if length > 0 {
+        let path = String(decoding: buffer.prefix(Int(length)).prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        let url = URL(fileURLWithPath: path)
+        let components = url.pathComponents
+        if let bundleEnd = components.firstIndex(where: { $0.hasSuffix(".app") }) {
+            let bundlePath = NSString.path(withComponents: Array(components[...bundleEnd]))
+            return (bundlePath, String(components[bundleEnd].dropLast(4)))
+        }
+        return (path, url.lastPathComponent)
+    }
+    if let fallback { return ("pid:\(pid)", fallback) }
+    let nameLength = proc_name(pid, &buffer, UInt32(buffer.count))
+    let name = nameLength > 0
+        ? String(decoding: buffer.prefix(Int(nameLength)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        : String(pid)
+    return ("pid:\(pid)", name)
 }

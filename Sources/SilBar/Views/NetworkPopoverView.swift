@@ -20,6 +20,7 @@ struct NetworkPopoverView: View {
                             pid: $0.pid,
                             name: $0.name,
                             primary: ByteFormatter.speed($0.totalBytesPerSecond),
+                            identity: $0.identity,
                             detailItems: [
                                 ProcessRowDetail(
                                     systemImage: "arrow.down",
@@ -31,7 +32,8 @@ struct NetworkPopoverView: View {
                                 )
                             ]
                         )
-                    }
+                    },
+                    sampleStatus: monitor.snapshot.networkProcesses.statusText
                 )
             }
             .padding(14)

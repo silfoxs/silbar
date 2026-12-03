@@ -16,18 +16,22 @@ final class StatusBarController: NSObject {
     private let clipboardPanel: MenuBarGlassPanelController
     private let clipboardHostingView: NSHostingView<ClipboardStatusIcon>
     private let mainHostingView: NSHostingView<MainStatusIcon>
-    private var metricItems: [StatusBarMetricKind: MetricStatusItem] = [:]
+    private var metricSlots: [MetricStatusSlot] = []
     private var metricOrder: [StatusBarMetricKind] = []
     private var snapshotCancellable: AnyCancellable?
     private var preferencesCancellable: AnyCancellable?
     private var localEventMonitor: Any?
     private var globalEventMonitor: Any?
     private var resignActiveObserver: NSObjectProtocol?
+    private var screenChangeObserver: NSObjectProtocol?
     private weak var activePanel: MenuBarGlassPanelController?
 
-    init(monitor: SystemMonitor) {
+    var hasMainButton: Bool { mainStatusItem.button != nil }
+
+    init(monitor: SystemMonitor, pasteboard: NSPasteboard = .general) {
         self.monitor = monitor
-        let clipboardHistory = ClipboardHistoryStore()
+        let clipboardHistory = ClipboardHistoryStore(pasteboard: pasteboard,
+                                                     isEnabled: StatusBarPreferences.isClipboardHistoryEnabled())
         self.clipboardHistory = clipboardHistory
         clipboardStatusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         mainStatusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -58,9 +62,7 @@ final class StatusBarController: NSObject {
         clipboardPanel = MenuBarGlassPanelController(
             width: 430,
             fixedHeight: 620,
-            rootView: ClipboardPopoverView(store: clipboardHistory) { entry in
-                clipboardHistory.copy(entry)
-            }
+            rootView: ClipboardPopoverView(store: clipboardHistory)
         )
 
         super.init()
@@ -70,7 +72,8 @@ final class StatusBarController: NSObject {
         mainStatusItem.autosaveName = "SilBar.main"
         mainStatusItem.isVisible = true
         configureMainStatusButton()
-        rebuildMetricStatusItems()
+        createMetricStatusSlots()
+        applyPreferences()
         updateStatusItems(with: monitor.snapshot)
 
         snapshotCancellable = monitor.$snapshot.sink { [weak self] snapshot in
@@ -84,6 +87,7 @@ final class StatusBarController: NSObject {
                 guard let self else {
                     return
                 }
+                applyPreferences()
                 updateStatusItems(with: monitor.snapshot)
             }
     }
@@ -100,6 +104,7 @@ final class StatusBarController: NSObject {
                 }
                 self.stopCloseObservers()
                 self.activePanel = nil
+                self.monitor.setVisiblePanel(nil)
             }
         }
     }
@@ -111,6 +116,7 @@ final class StatusBarController: NSObject {
 
         button.title = ""
         button.image = nil
+        button.setAccessibilityLabel("SilBar 系统监控")
         button.target = self
         button.action = #selector(toggleMainPanel(_:))
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -132,7 +138,7 @@ final class StatusBarController: NSObject {
 
     private func configureClipboardStatusButton() {
         clipboardStatusItem.autosaveName = "SilBar.clipboard"
-        clipboardStatusItem.isVisible = StatusBarPreferences.isClipboardHistoryEnabled()
+        clipboardStatusItem.isVisible = clipboardHistory.isEnabled
 
         guard let button = clipboardStatusItem.button else {
             return
@@ -141,6 +147,7 @@ final class StatusBarController: NSObject {
         button.title = ""
         button.image = nil
         button.target = self
+        button.setAccessibilityLabel("剪贴板历史")
         button.action = #selector(toggleClipboardPanel(_:))
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
 
@@ -153,43 +160,29 @@ final class StatusBarController: NSObject {
         ])
     }
 
-    private func rebuildMetricStatusItems() {
-        for metricItem in metricItems.values {
-            NSStatusBar.system.removeStatusItem(metricItem.item)
-        }
+    private func createMetricStatusSlots() {
+        let initialOrder = StatusBarPreferences.orderedMetricKinds()
+        metricOrder = initialOrder
 
-        metricItems.removeAll()
-        metricOrder = StatusBarPreferences.orderedMetricKinds()
-
-        // Keep disabled items alive so enabling one later restores it to the
-        // existing SilBar group instead of creating a new item at the end of
-        // the menu bar.
-        for kind in metricOrder.reversed() {
+        // Create all metric status items once in a single contiguous batch using
+        // slot-based autosave names so macOS keeps them grouped together and
+        // never reorders them back to stale per-metric positions.
+        var created = [MetricStatusSlot?](repeating: nil, count: initialOrder.count)
+        for index in initialOrder.indices.reversed() {
+            let kind = initialOrder[index]
             let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-            item.autosaveName = "SilBar.metric.\(kind.rawValue)"
+            item.autosaveName = "SilBar.slot.\(index)"
             item.isVisible = true
 
-            let hostingView = NSHostingView(rootView: StatusBarMetricContent(kind: kind, snapshot: monitor.snapshot))
+            let presentation = StatusBarMetricPresentation(kind: kind, snapshot: monitor.snapshot)
+            let hostingView = NSHostingView(rootView: StatusBarMetricContent(kind: kind, presentation: presentation))
             guard let button = item.button else {
                 continue
             }
 
             button.title = ""
             button.image = nil
-
-            if kind == .network {
-                button.target = self
-                button.action = #selector(toggleNetworkPanel(_:))
-                button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-            } else if kind == .cpu || kind == .temp {
-                button.target = self
-                button.action = #selector(toggleCPUPanel(_:))
-                button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-            } else if kind == .memory {
-                button.target = self
-                button.action = #selector(toggleMemoryPanel(_:))
-                button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-            }
+            configureSlotButton(button, for: kind)
 
             hostingView.translatesAutoresizingMaskIntoConstraints = false
             hostingView.setContentHuggingPriority(.required, for: .horizontal)
@@ -202,35 +195,104 @@ final class StatusBarController: NSObject {
                 hostingView.centerYAnchor.constraint(equalTo: button.centerYAnchor)
             ])
 
-            metricItems[kind] = MetricStatusItem(item: item, hostingView: hostingView)
+            created[index] = MetricStatusSlot(item: item, hostingView: hostingView, kind: kind)
+        }
+
+        metricSlots = created.compactMap { $0 }
+    }
+
+    private func configureSlotButton(_ button: NSStatusBarButton?, for kind: StatusBarMetricKind) {
+        guard let button else {
+            return
+        }
+
+        button.setAccessibilityLabel(kind.title)
+
+        switch kind {
+        case .network:
+            button.target = self
+            button.action = #selector(toggleNetworkPanel(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        case .cpu, .temp:
+            button.target = self
+            button.action = #selector(toggleCPUPanel(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        case .memory:
+            button.target = self
+            button.action = #selector(toggleMemoryPanel(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        case .storage:
+            button.target = nil
+            button.action = nil
+        }
+    }
+
+    private func applyPreferences() {
+        let clipboardEnabled = StatusBarPreferences.isClipboardHistoryEnabled()
+        clipboardHistory.setEnabled(clipboardEnabled)
+        clipboardStatusItem.isVisible = clipboardEnabled
+        if !clipboardEnabled, activePanel === clipboardPanel {
+            close(clipboardPanel, animated: false)
+        }
+
+        let currentOrder = StatusBarPreferences.orderedMetricKinds()
+        metricOrder = currentOrder
+
+        for (index, kind) in currentOrder.enumerated() where index < metricSlots.count {
+            if metricSlots[index].kind != kind {
+                metricSlots[index].kind = kind
+                metricSlots[index].presentation = nil
+                configureSlotButton(metricSlots[index].item.button, for: kind)
+            }
+
+            let enabled = kind.isEnabled
+            if metricSlots[index].item.isVisible != enabled {
+                metricSlots[index].item.isVisible = enabled
+            }
+            if !enabled {
+                if metricSlots[index].item.length != 0 {
+                    metricSlots[index].item.length = 0
+                }
+                if let panel = panel(for: kind), activePanel === panel {
+                    close(panel, animated: false)
+                }
+            }
         }
     }
 
     private func updateStatusItems(with snapshot: MetricSnapshot) {
-        clipboardStatusItem.isVisible = StatusBarPreferences.isClipboardHistoryEnabled()
-
-        let currentOrder = StatusBarPreferences.orderedMetricKinds()
-        if currentOrder != metricOrder {
-            rebuildMetricStatusItems()
-        }
-
-        for kind in metricOrder {
-            guard let metricItem = metricItems[kind] else {
-                continue
+        for index in metricSlots.indices {
+            var slot = metricSlots[index]
+            guard slot.item.isVisible else { continue }
+            let kind = slot.kind
+            let presentation = StatusBarMetricPresentation(kind: kind, snapshot: snapshot)
+            guard slot.presentation != presentation || slot.item.length == 0 else { continue }
+            let needsMeasurement = slot.presentation?.value != presentation.value
+                || slot.presentation?.download != presentation.download || slot.item.length == 0
+            slot.presentation = presentation
+            metricSlots[index] = slot
+            slot.item.button?.setAccessibilityValue(presentation.accessibilityValue)
+            slot.hostingView.rootView = StatusBarMetricContent(kind: kind, presentation: presentation)
+            if needsMeasurement {
+                slot.hostingView.layoutSubtreeIfNeeded()
+                let width = max(kind.minimumWidth, slot.hostingView.fittingSize.width + 8)
+                if slot.item.length != width { slot.item.length = width }
             }
-
-            metricItem.item.isVisible = kind.isEnabled
-            guard kind.isEnabled else {
-                metricItem.item.length = 0
-                continue
-            }
-
-            metricItem.hostingView.rootView = StatusBarMetricContent(kind: kind, snapshot: snapshot)
-            metricItem.hostingView.layoutSubtreeIfNeeded()
-
-            let fittingWidth = metricItem.hostingView.fittingSize.width
-            metricItem.item.length = max(kind.minimumWidth, fittingWidth + 8)
         }
+    }
+
+    private func panel(for kind: StatusBarMetricKind) -> MenuBarGlassPanelController? {
+        switch kind {
+        case .network: networkPanel
+        case .cpu: cpuPanel
+        case .temp: tempPanel
+        case .memory: memoryPanel
+        case .storage: nil
+        }
+    }
+
+    private func button(for kind: StatusBarMetricKind) -> NSStatusBarButton? {
+        metricSlots.first(where: { $0.kind == kind })?.item.button
     }
 
     @objc private func toggleMainPanel(_ sender: Any?) {
@@ -242,7 +304,7 @@ final class StatusBarController: NSObject {
     }
 
     @objc private func toggleNetworkPanel(_ sender: Any?) {
-        guard let button = metricItems[.network]?.item.button else {
+        guard let button = button(for: .network) else {
             return
         }
 
@@ -261,7 +323,7 @@ final class StatusBarController: NSObject {
     }
 
     @objc private func toggleMemoryPanel(_ sender: Any?) {
-        guard let button = metricItems[.memory]?.item.button else {
+        guard let button = button(for: .memory) else {
             return
         }
 
@@ -285,8 +347,10 @@ final class StatusBarController: NSObject {
             return
         }
 
-        let switchedFromAnotherPanel = closeOtherPanels(except: panel)
+        let previous = activePanel
         activePanel = panel
+        let switchedFromAnotherPanel = closeOtherPanels(except: panel)
+        if previous !== panel { monitor.setVisiblePanel(samplingPanel(for: panel)) }
         startCloseObservers()
         panel.show(relativeTo: button, animated: !switchedFromAnotherPanel)
     }
@@ -296,6 +360,7 @@ final class StatusBarController: NSObject {
             if activePanel === panel {
                 stopCloseObservers()
                 activePanel = nil
+                monitor.setVisiblePanel(nil)
             }
             return
         }
@@ -304,7 +369,16 @@ final class StatusBarController: NSObject {
         if activePanel === panel {
             stopCloseObservers()
             activePanel = nil
+            monitor.setVisiblePanel(nil)
         }
+    }
+
+    private func samplingPanel(for panel: MenuBarGlassPanelController) -> SystemMonitor.Panel? {
+        if panel === mainPanel { return .dashboard }
+        if panel === networkPanel { return .network }
+        if panel === cpuPanel || panel === tempPanel { return .cpu }
+        if panel === memoryPanel { return .memory }
+        return nil
     }
 
     @discardableResult
@@ -318,10 +392,13 @@ final class StatusBarController: NSObject {
     }
 
     private func cpuPanel(for button: NSStatusBarButton) -> MenuBarGlassPanelController? {
-        if button === metricItems[.cpu]?.item.button {
+        guard let kind = metricSlots.first(where: { $0.item.button === button })?.kind else {
+            return nil
+        }
+        if kind == .cpu {
             return cpuPanel
         }
-        if button === metricItems[.temp]?.item.button {
+        if kind == .temp {
             return tempPanel
         }
         return nil
@@ -361,6 +438,12 @@ final class StatusBarController: NSObject {
                 self?.closeActivePanel()
             }
         }
+
+        screenChangeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.activePanel?.repositionForScreenChange() }
+        }
     }
 
     private func stopCloseObservers() {
@@ -378,6 +461,10 @@ final class StatusBarController: NSObject {
             NotificationCenter.default.removeObserver(resignActiveObserver)
             self.resignActiveObserver = nil
         }
+        if let screenChangeObserver {
+            NotificationCenter.default.removeObserver(screenChangeObserver)
+            self.screenChangeObserver = nil
+        }
     }
 
     private func closeActivePanel() {
@@ -393,6 +480,7 @@ final class StatusBarController: NSObject {
         guard let activePanel, activePanel.isShown else {
             stopCloseObservers()
             self.activePanel = nil
+            monitor.setVisiblePanel(nil)
             return
         }
 
@@ -411,8 +499,8 @@ final class StatusBarController: NSObject {
         if let clipboardButton = clipboardStatusItem.button {
             buttons.append(clipboardButton)
         }
-        for metricItem in metricItems.values {
-            if let button = metricItem.item.button {
+        for slot in metricSlots {
+            if let button = slot.item.button {
                 buttons.append(button)
             }
         }
@@ -428,9 +516,11 @@ final class StatusBarController: NSObject {
     }
 }
 
-private struct MetricStatusItem {
+private struct MetricStatusSlot {
     let item: NSStatusItem
     let hostingView: NSHostingView<StatusBarMetricContent>
+    var kind: StatusBarMetricKind
+    var presentation: StatusBarMetricPresentation?
 }
 
 private struct ClipboardStatusIcon: View {

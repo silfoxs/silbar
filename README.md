@@ -37,10 +37,10 @@ swift build -c release
 ./script/build_and_run.sh package
 ```
 
-App 版本默认读取 `build.env`：
+正式发布以 `build.env` 为版本来源。
 
 ```env
-APP_VERSION=0.2.0
+APP_VERSION=0.3.9
 APP_BUILD_NUMBER=1
 ```
 
@@ -54,17 +54,17 @@ APP_VERSION=1.2.3 APP_BUILD_NUMBER=42 ./script/build_and_run.sh package
 
 ### 应用内更新
 
-设置页底部提供“检查更新”。应用会读取 `silfoxs/silbar` 最新的已发布 GitHub Release，选择与当前 Mac 架构匹配的 DMG，确认后显示下载进度，校验 SHA-256、应用标识、版本和代码签名，再替换当前应用并自动重启。
+设置页底部提供“检查更新”。SilBar 从 GitHub Release 选择与当前运行架构匹配的 DMG，验证 SHA‑256、应用标识、版本和代码签名。新版启动并完成初始化后才删除旧版。新版启动失败时尝试恢复旧版，安装目录不可写时提供手动下载入口。这套回滚流程从使用新版更新器发起的更新开始生效。
 
-当前构建使用 ad-hoc 签名，代码签名校验用于检测安装包完整性，不代表 Apple Developer ID 身份认证。Release 资产必须提供有效的 SHA-256 digest；缺少校验值时，应用会拒绝安装更新。
+公开构建使用 ad-hoc 签名，SHA‑256 和签名校验用于检查安装包完整性。macOS 首次打开从互联网下载的应用时可能显示安全提示，提示内容取决于系统版本和设置。Release 资产需要提供有效的 GitHub SHA‑256 摘要，客户端才能安装更新。
 
-发布新版本时需要满足：
+### 发布 DMG
 
-- Release 必须从 draft 正式发布；GitHub 的 latest release API 不会返回 draft。
-- Release tag 中需包含版本号，例如 `Silbar-v0.4.0`。
-- Release 需包含 `SilBar-<版本>-arm64.dmg`、`SilBar-<版本>-x86_64.dmg` 或 `SilBar-<版本>-universal.dmg`。
-- Release 资产必须包含 GitHub 返回的有效 SHA-256 digest。
-- GitHub 仓库需允许未登录用户读取 Release；客户端不会内置私有仓库访问令牌。
+1. 在 `build.env` 更新版本号并合入 `main`。
+2. 从 `main` 手动运行 **Test and package SilBar**。工作流运行测试、构建 `arm64` DMG、检查包内版本和签名，并检查应用能否启动。
+3. 在目标 macOS 上检查安装和升级体验，再正式发布 GitHub Release 草稿。应用只会读取已发布的公开版本。
+
+客户端也识别 `x86_64` 和 `universal` DMG。当前发布流程只构建 Apple Silicon 安装包。
 
 ## 使用
 
@@ -78,6 +78,10 @@ APP_VERSION=1.2.3 APP_BUILD_NUMBER=42 ./script/build_and_run.sh package
 - CPU 温度
 - 内存占用
 - 硬盘占用
+
+### 剪贴板历史
+
+历史只保存在内存中，最多保留 20 条文本，每条最多 256 KiB。带有受支持的敏感或临时标记的内容会被跳过。可以从面板暂停或清空历史，关闭设置中的“剪贴板历史”会停止采集。
 
 ## 项目结构
 

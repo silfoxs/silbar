@@ -1,106 +1,67 @@
-name: Build Release
+name: Test and package SilBar
 
 on:
+  pull_request:
   push:
-    branches:
-      - main
+    branches: [main]
   workflow_dispatch:
 
 permissions:
-  contents: write
-
-concurrency:
-  group: main-release
-  cancel-in-progress: true
+  contents: read
 
 jobs:
-  build-release:
+  test:
     runs-on: macos-26
-
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+      - run: swift test --disable-xctest
+
+  release-draft:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: macos-26
+    permissions:
+      contents: write
+    concurrency:
+      group: silbar-release-draft
+    steps:
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Show toolchain
-        run: |
-          xcodebuild -version
-          swift --version
-
-      - name: Run tests
-        run: swift test
-
-      - name: Resolve build environment overrides
-        env:
-          APP_VERSION_OVERRIDE: ${{ vars.APP_VERSION }}
-          APP_BUILD_NUMBER_OVERRIDE: ${{ vars.APP_BUILD_NUMBER }}
-        run: |
-          if [[ -n "${APP_VERSION_OVERRIDE:-}" ]]; then
-            echo "APP_VERSION=$APP_VERSION_OVERRIDE" >> "$GITHUB_ENV"
-          fi
-
-          if [[ -n "${APP_BUILD_NUMBER_OVERRIDE:-}" ]]; then
-            echo "APP_BUILD_NUMBER=$APP_BUILD_NUMBER_OVERRIDE" >> "$GITHUB_ENV"
-          fi
-
-      - name: Build installer
-        id: build-installer
-        run: |
-          PACKAGE_PATH="$(./script/build_and_run.sh package | tail -n 1)"
-          PACKAGE_NAME="$(basename "$PACKAGE_PATH")"
-          APP_NAME="SilBar"
-          APP_VERSION="${PACKAGE_NAME#"$APP_NAME"-}"
-          APP_VERSION="${APP_VERSION%-arm64.dmg}"
-          APP_VERSION="${APP_VERSION%-x86_64.dmg}"
-          APP_VERSION="${APP_VERSION%-universal.dmg}"
-
-          echo "package_path=$PACKAGE_PATH" >> "$GITHUB_OUTPUT"
-          echo "package_name=$PACKAGE_NAME" >> "$GITHUB_OUTPUT"
-          echo "app_name=$APP_NAME" >> "$GITHUB_OUTPUT"
-          echo "app_version=$APP_VERSION" >> "$GITHUB_OUTPUT"
-
-      - name: Create or update draft GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG_NAME: Silbar-v${{ steps.build-installer.outputs.app_version }}
-          RELEASE_TITLE: Silbar-v${{ steps.build-installer.outputs.app_version }}
-          PACKAGE_PATH: ${{ steps.build-installer.outputs.package_path }}
-          PACKAGE_NAME: ${{ steps.build-installer.outputs.package_name }}
+      - name: Build and verify installer
+        id: installer
         run: |
           set -euo pipefail
+          source build.env
+          ./script/build_and_run.sh package | tee "$RUNNER_TEMP/silbar-package.log"
+          PACKAGE_PATH="$(tail -n 1 "$RUNNER_TEMP/silbar-package.log")"
+          ./script/verify_dmg.sh "$PACKAGE_PATH" "$APP_VERSION"
+          echo "path=$PACKAGE_PATH" >> "$GITHUB_OUTPUT"
+          echo "tag=Silbar-v$APP_VERSION" >> "$GITHUB_OUTPUT"
 
-          RELEASE_EXISTS=0
-          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            RELEASE_EXISTS=1
-            IS_DRAFT="$(gh release view "$TAG_NAME" --json isDraft --jq '.isDraft')"
-            if [[ "$IS_DRAFT" != "true" ]]; then
-              echo "Release $TAG_NAME is already published. Bump APP_VERSION before creating a new draft." >&2
+      - name: Create or update draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_PATH: ${{ steps.installer.outputs.path }}
+          TAG_NAME: ${{ steps.installer.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if git show-ref --verify --quiet "refs/tags/$TAG_NAME"; then
+            if [[ "$(git rev-parse "refs/tags/$TAG_NAME^{commit}")" != "$GITHUB_SHA" ]]; then
+              echo "Tag $TAG_NAME already points to another commit. Update APP_VERSION in build.env." >&2
               exit 1
             fi
           fi
 
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -f "$TAG_NAME" "$GITHUB_SHA"
-          git push origin "refs/tags/$TAG_NAME" --force
-
-          SHORT_SHA="${GITHUB_SHA::7}"
-          NOTES="Draft build from main commit ${SHORT_SHA}: ${PACKAGE_NAME}."
-
-          if [[ "$RELEASE_EXISTS" -eq 1 ]]; then
-            gh release edit "$TAG_NAME" --title "$RELEASE_TITLE" --notes "$NOTES"
-            while IFS= read -r asset_name; do
-              case "$asset_name" in
-                SilBar*.dmg)
-                  gh release delete-asset "$TAG_NAME" "$asset_name" --yes
-                  ;;
-              esac
-            done < <(gh release view "$TAG_NAME" --json assets --jq '.assets[].name')
+          if STATE="$(gh release view "$TAG_NAME" --json isDraft --jq '.isDraft')"; then
+            if [[ "$STATE" != true ]]; then
+              echo "Release $TAG_NAME is already published. Update APP_VERSION in build.env." >&2
+              exit 1
+            fi
+            gh release edit "$TAG_NAME" --target "$GITHUB_SHA"
             gh release upload "$TAG_NAME" "$PACKAGE_PATH" --clobber
           else
-            gh release create "$TAG_NAME" "$PACKAGE_PATH" \
-              --title "$RELEASE_TITLE" \
-              --notes "$NOTES" \
-              --draft
+            gh release create "$TAG_NAME" "$PACKAGE_PATH" --target "$GITHUB_SHA" \
+              --title "$TAG_NAME" --notes "Built from ${GITHUB_SHA::7}." --draft
           fi

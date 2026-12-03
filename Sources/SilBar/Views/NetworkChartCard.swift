@@ -5,8 +5,14 @@ struct NetworkChartCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label("上传 / 下载", systemImage: "chart.bar.xaxis")
-                .font(.headline)
+            HStack {
+                Label("上传 / 下载", systemImage: "chart.bar.xaxis")
+                    .font(.headline)
+                Spacer()
+                if let status = snapshot.network.statusText {
+                    Text(status).font(.caption).foregroundStyle(.secondary)
+                }
+            }
 
             BarChart(samples: snapshot.networkHistory)
                 .frame(height: 92)
@@ -29,9 +35,11 @@ private struct BarChart: View {
     var body: some View {
         GeometryReader { proxy in
             let maxValue = max(samples.map { max($0.uploadBytesPerSecond, $0.downloadBytesPerSecond) }.max() ?? 1, 1)
-            let barGroupWidth = CGFloat(7)
+            let slot = proxy.size.width / 36
+            let spacing = min(3, slot / 3)
+            let barGroupWidth = max(1, slot - spacing)
 
-            HStack(alignment: .center, spacing: 3) {
+            HStack(alignment: .center, spacing: spacing) {
                 ForEach(samples) { sample in
                     let halfHeight = proxy.size.height / 2
 
@@ -57,7 +65,15 @@ private struct BarChart: View {
             }
         }
         .animation(nil, value: samples.map(\.id))
-        .accessibilityLabel("上传下载柱状图")
+        .accessibilityRepresentation {
+            Text("上传下载柱状图。\(summary)")
+        }
+    }
+
+    private var summary: String {
+        guard let download = samples.map(\.downloadBytesPerSecond).max(),
+              let upload = samples.map(\.uploadBytesPerSecond).max() else { return "暂无采样数据" }
+        return "近 36 秒最高下载 \(ByteFormatter.speed(download))，最高上传 \(ByteFormatter.speed(upload))"
     }
 
     private func barHeight(_ value: UInt64, maxValue: UInt64, availableHeight: CGFloat) -> CGFloat {

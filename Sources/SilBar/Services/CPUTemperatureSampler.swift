@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 import IOKit
 
-final class CPUTemperatureSampler: @unchecked Sendable {
+actor CPUTemperatureSampler {
     private let preferredKeys = [
         "Tp09", "Tp0T", "Tp0P", "Tp0E", "Tp0F", "Tp0H",
         "Tp01", "Tp05", "Tp0D", "Tp0d", "Tp1h", "Tp2h",
@@ -10,13 +10,17 @@ final class CPUTemperatureSampler: @unchecked Sendable {
         "TCXC", "TCXc", "TC0C", "TC1C", "TC2C", "TC3C"
     ]
     private var discoveredKey: String?
+    private var nextDiscovery = ContinuousClock.now
 
     func sampleCelsius() -> Double? {
         sampleSMCCelsius() ?? sampleHIDCelsius()
     }
 
     private func sampleSMCCelsius() -> Double? {
+        guard discoveredKey != nil || ContinuousClock.now >= nextDiscovery else { return nil }
         guard let connection = SMCConnection.open() else {
+            nextDiscovery = ContinuousClock.now + .seconds(60)
+            discoveredKey = nil
             return nil
         }
         defer {
@@ -27,14 +31,13 @@ final class CPUTemperatureSampler: @unchecked Sendable {
             return value
         }
 
-        if let match = preferredKeys.compactMap({ key -> (String, Double)? in
-            guard let value = connection.readTemperature(key: key), value.isPlausibleTemperature else {
-                return nil
+        discoveredKey = nil
+        nextDiscovery = ContinuousClock.now + .seconds(60)
+        for key in preferredKeys {
+            if let value = connection.readTemperature(key: key), value.isPlausibleTemperature {
+                discoveredKey = key
+                return value
             }
-            return (key, value)
-        }).first {
-            discoveredKey = match.0
-            return match.1
         }
 
         if let match = connection.discoverTemperature().first {
@@ -61,9 +64,7 @@ private final class AppleSiliconHIDTemperatureReader {
     private let temperatureEventType: Int64 = 15
     private let cpuPrefixes = [
         "pACC MTR Temp",
-        "eACC MTR Temp",
-        "PMU tdie",
-        "PMU2 tdie"
+        "eACC MTR Temp"
     ]
 
     func sampleCPUCelsius() -> Double? {
@@ -84,7 +85,6 @@ private final class AppleSiliconHIDTemperatureReader {
         let services = servicesRef.takeRetainedValue()
 
         var cpuValues: [Double] = []
-        var fallbackValues: [Double] = []
 
         for index in 0..<CFArrayGetCount(services) {
             let service = unsafeBitCast(
@@ -93,6 +93,7 @@ private final class AppleSiliconHIDTemperatureReader {
             )
 
             guard
+                let name = productName(for: service), cpuPrefixes.contains(where: name.hasPrefix),
                 let eventRef = IOHIDServiceClientCopyEvent(service, temperatureEventType, 0, 0)
             else {
                 continue
@@ -104,14 +105,10 @@ private final class AppleSiliconHIDTemperatureReader {
                 continue
             }
 
-            if let name = productName(for: service), cpuPrefixes.contains(where: name.hasPrefix) {
-                cpuValues.append(value)
-            } else {
-                fallbackValues.append(value)
-            }
+            cpuValues.append(value)
         }
 
-        return cpuValues.max() ?? fallbackValues.max()
+        return cpuValues.max()
     }
 
     private func productName(for service: IOHIDServiceClientRef) -> String? {
@@ -250,7 +247,7 @@ private final class SMCConnection {
         for index in 0..<min(count, 4_096) {
             guard
                 let key = key(at: index),
-                key.hasPrefix("T"),
+                key.hasPrefix("Tp") || key.hasPrefix("TC"),
                 let value = readTemperature(key: key),
                 value.isPlausibleTemperature
             else {
@@ -260,8 +257,7 @@ private final class SMCConnection {
             matches.append((key, value))
         }
 
-        let preferred = matches.filter { $0.0.hasPrefix("Tp") || $0.0.hasPrefix("TC") }
-        return preferred.isEmpty ? matches : preferred
+        return matches
     }
 
     private func keyCount() -> Int? {

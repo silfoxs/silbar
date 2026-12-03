@@ -7,6 +7,10 @@ enum ByteFormatter {
         "\(format(bytesPerSecond, minimumUnitIndex: 1))/s"
     }
 
+    static func speed(_ bytesPerSecond: UInt64?) -> String {
+        bytesPerSecond.map { speed($0) } ?? "—"
+    }
+
     static func size(_ bytes: UInt64) -> String {
         format(bytes, minimumUnitIndex: 0)
     }

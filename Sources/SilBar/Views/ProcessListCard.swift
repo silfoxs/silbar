@@ -6,13 +6,11 @@ struct ProcessRow: Identifiable {
     let pid: Int32?
     let name: String
     let primary: String
+    var identity: String? = nil
     var detailItems: [ProcessRowDetail] = []
 
     var id: String {
-        if let pid {
-            return "pid:\(pid)"
-        }
-        return "name:\(name)"
+        identity ?? pid.map { "pid:\($0):\(name)" } ?? "name:\(name)"
     }
 }
 
@@ -30,22 +28,31 @@ struct ProcessListCard: View {
     let systemImage: String
     let rows: [ProcessRow]
     var emptyText = "暂无采样数据"
+    var sampleStatus: String?
+    var subtitle: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Label(title, systemImage: systemImage)
                 .font(.headline)
 
+            if let subtitle {
+                Text(subtitle).font(.caption).foregroundStyle(.secondary)
+            }
             if rows.isEmpty {
-                Text(emptyText)
+                Text(sampleStatus ?? emptyText)
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 48, alignment: .center)
             } else {
+                if let sampleStatus {
+                    Text(sampleStatus).font(.caption).foregroundStyle(.secondary)
+                }
                 VStack(spacing: 8) {
                     ForEach(rows) { row in
                         HStack(spacing: 10) {
                             ProcessIcon(pid: row.pid, name: row.name)
+                                .accessibilityHidden(true)
 
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(row.name)
@@ -75,6 +82,7 @@ struct ProcessListCard: View {
                         .padding(.vertical, row.detailItems.isEmpty ? 6 : 7)
                         .frame(minHeight: row.detailItems.isEmpty ? 36 : 48)
                         .lightBackground(cornerRadius: 14)
+                        .accessibilityElement(children: .combine)
                     }
                 }
             }
@@ -85,7 +93,11 @@ struct ProcessListCard: View {
 }
 
 private struct ProcessIcon: View {
-    private static let cache = NSCache<NSString, NSImage>()
+    private static let cache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 96
+        return cache
+    }()
 
     let pid: Int32?
     let name: String
@@ -98,7 +110,7 @@ private struct ProcessIcon: View {
     }
 
     private var icon: NSImage {
-        let cacheKey = pid.map { "pid:\($0)" } ?? "name:\(name)"
+        let cacheKey = pid.map { "pid:\($0):\(name)" } ?? "name:\(name)"
         if let cached = Self.cache.object(forKey: cacheKey as NSString) {
             return cached
         }
@@ -121,7 +133,7 @@ private struct ProcessIcon: View {
                 app.executableURL?.lastPathComponent
             ].compactMap { $0?.lowercased() }
             let normalizedName = name.lowercased()
-            return candidates.contains(normalizedName) || candidates.contains { normalizedName.contains($0) || $0.contains(normalizedName) }
+            return candidates.contains(normalizedName)
         }), let icon = app.icon {
             return icon
         }

@@ -8,7 +8,7 @@ MIN_SYSTEM_VERSION="26.0"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_ENV_FILE="$ROOT_DIR/build.env"
-DIST_DIR="$ROOT_DIR/dist"
+DIST_DIR="${SILBAR_DIST_DIR:-$ROOT_DIR/dist}"
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
 APP_CONTENTS="$APP_BUNDLE/Contents"
 APP_MACOS="$APP_CONTENTS/MacOS"
@@ -62,18 +62,13 @@ sanitize_filename_part() {
 }
 
 detect_binary_arch() {
-  local binary_info
-  binary_info="$(file "$APP_BINARY")"
-
-  if [[ "$binary_info" == *"universal binary"* ]] || [[ "$binary_info" == *"arm64"* && "$binary_info" == *"x86_64"* ]]; then
-    echo "universal"
-  elif [[ "$binary_info" == *"arm64"* ]]; then
-    echo "arm64"
-  elif [[ "$binary_info" == *"x86_64"* ]]; then
-    echo "x86_64"
-  else
-    uname -m
-  fi
+  local archs
+  archs="$(/usr/bin/lipo -archs "$APP_BINARY")"
+  case "$archs" in
+    arm64|x86_64) echo "$archs" ;;
+    'arm64 x86_64'|'x86_64 arm64') echo universal ;;
+    *) echo "Unsupported architecture: $archs" >&2; return 1 ;;
+  esac
 }
 
 create_installer_background() {
@@ -102,6 +97,10 @@ if [[ -z "$APP_VERSION" ]]; then
   exit 1
 fi
 APP_BUILD_NUMBER="${APP_BUILD_NUMBER:-${GITHUB_RUN_NUMBER:-1}}"
+if [[ ! "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || ! "$APP_BUILD_NUMBER" =~ ^[0-9]+$ ]]; then
+  echo "APP_VERSION must be X.Y.Z and APP_BUILD_NUMBER must be an integer." >&2
+  exit 1
+fi
 
 if [[ "$MODE" != "package" ]]; then
   pkill -x "$APP_NAME" >/dev/null 2>&1 || true
@@ -178,9 +177,6 @@ if [[ "$MODE" == "package" ]]; then
       /usr/bin/hdiutil detach "$INSTALLER_VOLUME_DIR" >/dev/null 2>&1 || true
       INSTALLER_VOLUME_DIR=""
     fi
-    if [[ -d "/Volumes/$APP_NAME" ]]; then
-      /usr/bin/hdiutil detach "/Volumes/$APP_NAME" >/dev/null 2>&1 || true
-    fi
     if [[ -n "$INSTALLER_MOUNT_DIR" ]]; then
       rmdir "$INSTALLER_MOUNT_DIR" >/dev/null 2>&1 || true
       INSTALLER_MOUNT_DIR=""
@@ -200,19 +196,17 @@ if [[ "$MODE" == "package" ]]; then
   hdiutil create -volname "$APP_NAME" -srcfolder "$INSTALLER_STAGING_DIR" -ov -format UDRW "$INSTALLER_TEMP_PATH" >/dev/null
 
   INSTALLER_MOUNT_DIR="$(mktemp -d "$DIST_DIR/dmg-mount.XXXXXX")"
-  ATTACH_OUTPUT="$(hdiutil attach "$INSTALLER_TEMP_PATH" -nobrowse -readwrite -mountpoint "$INSTALLER_MOUNT_DIR")"
-  if [[ -d "$INSTALLER_MOUNT_DIR/$APP_NAME.app" ]]; then
-    INSTALLER_VOLUME_DIR="$INSTALLER_MOUNT_DIR"
-  else
-    INSTALLER_VOLUME_DIR="$(printf "%s\n" "$ATTACH_OUTPUT" | awk 'NF && $NF ~ /^\// { print $NF; exit }')"
-  fi
-  if [[ -z "$INSTALLER_VOLUME_DIR" || ! -d "$INSTALLER_VOLUME_DIR/$APP_NAME.app" ]]; then
+  hdiutil attach "$INSTALLER_TEMP_PATH" -nobrowse -readwrite -mountpoint "$INSTALLER_MOUNT_DIR" >/dev/null
+  INSTALLER_VOLUME_DIR="$INSTALLER_MOUNT_DIR"
+  if [[ ! -d "$INSTALLER_VOLUME_DIR/$APP_NAME.app" ]]; then
     echo "failed to mount installer disk image" >&2
     exit 1
   fi
 
   /usr/bin/SetFile -a V "$INSTALLER_VOLUME_DIR/$INSTALLER_BACKGROUND_DIR" >/dev/null 2>&1 || true
-  configure_installer_dmg "$INSTALLER_VOLUME_DIR"
+  if ! configure_installer_dmg "$INSTALLER_VOLUME_DIR"; then
+    echo "Finder layout unavailable. The installer still includes SilBar.app and the Applications shortcut." >&2
+  fi
   rm -rf "$INSTALLER_VOLUME_DIR/.fseventsd" "$INSTALLER_VOLUME_DIR/.Trashes"
   sync
   cleanup_installer_mount

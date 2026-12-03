@@ -2,43 +2,51 @@ import SwiftUI
 
 struct ClipboardPopoverView: View {
     @ObservedObject var store: ClipboardHistoryStore
-    let onCopy: (ClipboardEntry) -> Void
     @State private var showsCopyConfirmation = false
     @State private var confirmationTask: Task<Void, Never>?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-                .padding(.horizontal, 14)
-                .padding(.top, 14)
-                .padding(.bottom, 10)
+        GlassEffectContainer(spacing: 14) {
+            VStack(spacing: 0) {
+                header
+                    .padding(.horizontal, 14)
+                    .padding(.top, 14)
+                    .padding(.bottom, 10)
 
-            history
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .overlay(alignment: .bottom) {
-            if showsCopyConfirmation {
-                Label("已复制", systemImage: "checkmark.circle.fill")
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(.green)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .glassEffect(.regular, in: .capsule)
-                    .padding(.bottom, 14)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                history
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
-        }
-        .animation(.easeOut(duration: 0.16), value: showsCopyConfirmation)
-        .onDisappear {
-            confirmationTask?.cancel()
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .overlay(alignment: .bottom) {
+                if showsCopyConfirmation {
+                    Label("已复制", systemImage: "checkmark.circle.fill")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.green)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .glassEffect(.regular, in: .capsule)
+                        .padding(.bottom, 14)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: showsCopyConfirmation)
+            .onDisappear {
+                confirmationTask?.cancel()
+                showsCopyConfirmation = false
+            }
         }
     }
 
     private var header: some View {
-        Label("剪贴板历史", systemImage: "clipboard")
-            .font(.headline)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        HStack {
+            Label("剪贴板历史", systemImage: "clipboard")
+                .font(.headline)
+            Spacer()
+            Button("清空") { store.clear() }
+                .buttonStyle(PanelActionButtonStyle())
+                .disabled(store.entries.isEmpty)
+        }
     }
 
     @ViewBuilder
@@ -52,26 +60,34 @@ struct ClipboardPopoverView: View {
                 .padding(.horizontal, 14)
                 .padding(.top, 4)
         } else {
-            ScrollView(.vertical, showsIndicators: false) {
-                LazyVStack(spacing: 8) {
-                    ForEach(store.entries) { entry in
-                        Button {
-                            onCopy(entry)
-                            showCopyConfirmation()
-                        } label: {
-                            ClipboardHistoryRow(entry: entry)
+            ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: false) {
+                    LazyVStack(spacing: 8) {
+                        ForEach(store.entries) { entry in
+                            Button {
+                                if store.copy(entry) {
+                                    showCopyConfirmation()
+                                }
+                            } label: {
+                                ClipboardHistoryRow(entry: entry)
+                            }
+                            .buttonStyle(.plain)
+                            .id(entry.id)
                         }
-                        .buttonStyle(.plain)
+                    }
+                }
+                .contentMargins(.top, 8, for: .scrollContent)
+                .contentMargins(.bottom, 12, for: .scrollContent)
+                .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
+                .scrollClipDisabled(false)
+                .clipped()
+                .padding(.horizontal, 14)
+                .onChange(of: store.presentationID) { _, _ in
+                    if let firstID = store.entries.first?.id {
+                        proxy.scrollTo(firstID, anchor: .top)
                     }
                 }
             }
-            .contentMargins(.top, 8, for: .scrollContent)
-            .contentMargins(.bottom, 12, for: .scrollContent)
-            .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
-            .scrollClipDisabled(false)
-            .clipped()
-            .padding(.horizontal, 14)
-            .id(store.presentationID)
         }
     }
 

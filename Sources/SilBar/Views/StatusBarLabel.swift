@@ -82,41 +82,64 @@ enum StatusBarMetricKind: String, CaseIterable, Identifiable {
     }
 }
 
+struct StatusBarMetricPresentation: Equatable {
+    let value: String
+    var download: String? = nil
+    let status: String?
+
+    init(kind: StatusBarMetricKind, snapshot: MetricSnapshot) {
+        switch kind {
+        case .network:
+            value = ByteFormatter.speed(snapshot.uploadBytesPerSecond)
+            download = ByteFormatter.speed(snapshot.downloadBytesPerSecond)
+            status = snapshot.network.statusText
+        case .cpu:
+            value = Self.percent(snapshot.cpuPercent)
+            status = snapshot.cpu.statusText
+        case .temp:
+            value = snapshot.cpuTemperatureCelsius.map { "\(Int($0.rounded()))°" } ?? "-%"
+            status = nil
+        case .memory:
+            value = Self.percent(snapshot.memoryPercent)
+            status = snapshot.memory.statusText
+        case .storage:
+            value = Self.percent(snapshot.storagePercent)
+            status = snapshot.storage.statusText
+        }
+    }
+
+    static func percent(_ value: Double?) -> String {
+        value.map { "\(Int($0.rounded()))%" } ?? "—"
+    }
+
+    var accessibilityValue: String {
+        let values = download.map { "上传 \(value)，下载 \($0)" } ?? value
+        return status.map { "\(values)，\($0)" } ?? values
+    }
+}
+
 struct StatusBarMetricContent: View {
     let kind: StatusBarMetricKind
-    let snapshot: MetricSnapshot
+    let presentation: StatusBarMetricPresentation
 
     var body: some View {
         Group {
             switch kind {
             case .network:
-                NetworkTransferLabel(
-                    upload: ByteFormatter.speed(snapshot.uploadBytesPerSecond),
-                    download: ByteFormatter.speed(snapshot.downloadBytesPerSecond)
-                )
+                NetworkTransferLabel(upload: presentation.value, download: presentation.download ?? "—")
             case .cpu:
-                StatusBarMetric(label: "CPU", value: percent(snapshot.cpuPercent))
+                StatusBarMetric(label: "CPU", value: presentation.value)
             case .temp:
-                StatusBarMetric(label: "TEMP", value: temperature(snapshot.cpuTemperatureCelsius))
+                StatusBarMetric(label: "TEMP", value: presentation.value)
             case .memory:
-                StatusBarMetric(label: "MEM", value: percent(snapshot.memoryPercent))
+                StatusBarMetric(label: "MEM", value: presentation.value)
             case .storage:
-                StatusBarMetric(label: "SSD", value: percent(snapshot.storagePercent))
+                StatusBarMetric(label: "SSD", value: presentation.value)
             }
         }
+        .opacity(presentation.status == nil ? 1 : 0.65)
         .fixedSize(horizontal: true, vertical: true)
-    }
-
-    private func percent(_ value: Double) -> String {
-        "\(Int(value.rounded()))%"
-    }
-
-    private func temperature(_ value: Double?) -> String {
-        guard let value else {
-            return "--°"
-        }
-
-        return "\(Int(value.rounded()))°"
+        .accessibilityHidden(true)
     }
 }
 
