@@ -88,15 +88,21 @@ jobs:
           RELEASE_SHA: ${{ steps.release.outputs.sha }}
         run: |
           set -euo pipefail
-          if STATE="$(gh release view "$TAG_NAME" --json isDraft --jq '.isDraft')"; then
-            if [[ "$STATE" == false ]]; then
-              echo "$TAG_NAME is already published."
-              exit 0
-            fi
-            gh release edit "$TAG_NAME" --target "$RELEASE_SHA"
-            gh release upload "$TAG_NAME" "$PACKAGE_PATH" --clobber
-          else
-            gh release create "$TAG_NAME" "$PACKAGE_PATH" --target "$RELEASE_SHA" \
-              --title "$TAG_NAME" --notes "Built from ${RELEASE_SHA::7}." --draft
+          STATE="$(gh release view "$TAG_NAME" --json isDraft --jq '.isDraft')" || STATE=missing
+          if [[ "$STATE" == false ]]; then
+            echo "$TAG_NAME is already published."
+            exit 0
           fi
-          gh release edit "$TAG_NAME" --draft=false
+
+          if ! git show-ref --verify --quiet "refs/tags/$TAG_NAME"; then
+            git tag "$TAG_NAME" "$RELEASE_SHA"
+          fi
+          git push origin "refs/tags/$TAG_NAME"
+
+          if [[ "$STATE" == true ]]; then
+            gh release upload "$TAG_NAME" "$PACKAGE_PATH" --clobber
+            gh release edit "$TAG_NAME" --draft=false
+          else
+            gh release create "$TAG_NAME" "$PACKAGE_PATH" --verify-tag \
+              --title "$TAG_NAME" --notes "Built from ${RELEASE_SHA::7}."
+          fi
