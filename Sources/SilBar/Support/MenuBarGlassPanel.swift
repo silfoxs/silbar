@@ -55,7 +55,7 @@ final class MenuBarGlassPanelController {
         )
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
+        panel.hasShadow = false
         panel.isFloatingPanel = true
         panel.becomesKeyOnlyIfNeeded = true
         panel.hidesOnDeactivate = false
@@ -66,6 +66,10 @@ final class MenuBarGlassPanelController {
 
         let contentFrame = NSRect(origin: .zero, size: initialRect.size)
         let contentView = NSView(frame: contentFrame)
+        contentView.wantsLayer = true
+        contentView.layer?.cornerRadius = cornerRadius
+        contentView.layer?.cornerCurve = .continuous
+        contentView.layer?.masksToBounds = true
 
         let glassView = NSGlassEffectView(frame: contentFrame)
         glassView.style = .regular
