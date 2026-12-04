@@ -61,8 +61,9 @@ APP_VERSION=1.2.3 APP_BUILD_NUMBER=42 ./script/build_and_run.sh package
 ### 发布 DMG
 
 1. 在 `build.env` 更新版本号并合入 `main`。
-2. 从 `main` 手动运行 **Test and package SilBar**。工作流运行测试、构建 `arm64` DMG、检查包内版本和签名，并检查应用能否启动。
-3. 在目标 macOS 上检查安装和升级体验，再正式发布 GitHub Release 草稿。应用只会读取已发布的公开版本。
+2. 推送 `main` 会自动运行 **Test and package SilBar**。对于尚未发布的版本，测试通过后工作流会构建 `arm64` DMG，校验版本、签名和应用启动，再公开发布 GitHub Release。
+
+如果版本标签已指向 `main` 中的提交，工作流会从该标签构建。也可以在 Actions 页面从 `main` 手动运行工作流。
 
 客户端也识别 `x86_64` 和 `universal` DMG。当前发布流程只构建 Apple Silicon 安装包。
 
