@@ -40,7 +40,7 @@ swift build -c release
 正式发布以 `build.env` 为版本来源。
 
 ```env
-APP_VERSION=0.3.9
+APP_VERSION=0.3.10
 APP_BUILD_NUMBER=1
 ```
 
