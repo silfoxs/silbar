@@ -61,7 +61,8 @@ APP_VERSION=1.2.3 APP_BUILD_NUMBER=42 ./script/build_and_run.sh package
 ### 发布 DMG
 
 1. 在 `build.env` 更新版本号并合入 `main`。
-2. 推送 `main` 会自动运行 **Test and package SilBar**。对于尚未发布的版本，测试通过后工作流会构建 `arm64` DMG，校验版本、签名和应用启动，再公开发布 GitHub Release。
+2. 推送 `main` 会自动运行 **Test and package SilBar**。对于尚未发布的版本，测试通过后工作流会构建 `arm64` DMG，校验版本、签名和应用启动，再上传到 GitHub Release 草稿。
+3. 在 GitHub Releases 中打开草稿，确认后手动点击 **Publish release** 公开发布。
 
 如果版本标签已指向 `main` 中的提交，工作流会从该标签构建。也可以在 Actions 页面从 `main` 手动运行工作流。
 

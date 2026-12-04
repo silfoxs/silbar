@@ -79,7 +79,7 @@ jobs:
           ./script/verify_dmg.sh "$PACKAGE_PATH" "$EXPECTED_VERSION"
           echo "path=$PACKAGE_PATH" >> "$GITHUB_OUTPUT"
 
-      - name: Publish GitHub Release
+      - name: Create or update GitHub Release draft
         if: steps.release.outputs.tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
@@ -101,8 +101,7 @@ jobs:
 
           if [[ "$STATE" == true ]]; then
             gh release upload "$TAG_NAME" "$PACKAGE_PATH" --clobber
-            gh release edit "$TAG_NAME" --draft=false
           else
-            gh release create "$TAG_NAME" "$PACKAGE_PATH" --verify-tag \
+            gh release create "$TAG_NAME" "$PACKAGE_PATH" --verify-tag --draft \
               --title "$TAG_NAME" --notes "Built from ${RELEASE_SHA::7}."
           fi
